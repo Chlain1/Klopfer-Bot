@@ -60,9 +60,8 @@ oder auf die Festplatte geschrieben. Das spart Speicherplatz und Zeit und
 entfällt die Abhängigkeit von einem separaten, ausfallanfälligen Lavalink-Dienst.
 
 Suchanfragen werden zuerst auf YouTube und bei Fehlschlag automatisch auf
-SoundCloud aufgelöst. `yt-dlp` läuft als Subprozess und aktualisiert sich beim
-Start sowie alle 12 Stunden selbst (`pip install --upgrade`), sodass Änderungen
-an den Plattform-APIs ohne Rebuild oder Neustart des Containers geheilt werden -
+SoundCloud aufgelöst. `yt-dlp` läuft als Subprozess in der Version, die in
+`requirements.txt` festgelegt ist, und wird nur durch einen neuen Build aktualisiert -
 es sind keine Cookies oder API-Tokens nötig.
 
 Gegen YouTubes Bot-Erkennung ("Sign in to confirm you're not a bot", typisch bei
@@ -112,16 +111,13 @@ docker-compose up -d --build
    ```
 
 3. Manche Plattformen (z.B. YouTube) ändern gelegentlich ihre interne API, worauf
-   `yt-dlp` reagieren muss. Der Bot aktualisiert `yt-dlp` (samt PO-Token-Plugin)
-   deshalb automatisch beim Start und alle 12 Stunden - ein manuelles Update oder
-   Rebuild ist normalerweise nicht nötig. Falls Songs trotzdem länger nicht laden,
-   zeigen die Logs (`yt-dlp self-update ...`), ob das Update fehlschlägt.
+   `yt-dlp` reagieren muss. Laden Songs nicht mehr, erhöhe die Version von `yt-dlp` in
+   `requirements.txt` und baue den Bot neu (`docker-compose up -d --build`).
 
 4. Meldet YouTube "Sign in to confirm you're not a bot", prüfe, ob der
    `pot-provider`-Service läuft (`docker-compose ps`, `docker-compose logs
-   pot-provider`). Gelegentliches `docker-compose pull pot-provider` hält das
-   Provider-Image aktuell, falls sich Client- und Server-Version zu weit
-   auseinanderentwickeln (yt-dlp warnt dann in den Logs).
+   pot-provider`). Seine Version in `docker-compose.yml` muss zu
+   `bgutil-ytdlp-pot-provider` in `requirements.txt` passen, aktualisiere immer beide.
 
 ## Entwicklung
 

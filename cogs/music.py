@@ -8,7 +8,7 @@ from contextlib import suppress
 from urllib.parse import urlsplit
 
 import discord
-from discord.ext import commands, tasks
+from discord.ext import commands
 
 url_rx = re.compile(r'https?://(?:www\.)?.+')
 
@@ -23,15 +23,13 @@ ALLOWED_SITES = (
 # URL and is therefore disabled for everything else.
 SHORT_LINK_HOST = 'on.soundcloud.com'
 
-# yt-dlp is run as a subprocess instead of being imported as a module. Every
-# extraction therefore picks up whatever version is currently installed, which
-# lets the self-update task below fix site breakage (usually YouTube) while the
-# bot keeps running - no cookies, no restart, no redeploy needed.
+# yt-dlp is run as a subprocess instead of being imported as a module, so that a slow
+# or hanging extraction can be killed. Its version is pinned in requirements.txt: if a
+# site (usually YouTube) stops working, raise the version there and redeploy.
 YTDLP_COMMON_ARGS = [
     '--ignore-config',
     '--quiet',
     '--no-warnings',
-    '--no-check-certificates',
     '--source-address', '0.0.0.0',
     '--default-search', 'ytsearch',
 ]
@@ -202,7 +200,12 @@ class GuildMusicState:
         self.repeat = False
         self.repeat_queue = False
         self.channel_id: int | None = None
-        self.lowpass_freq: float = 0.0
+        # Cutoff frequency in Hz, 0 if the filter is off.
+        self.lowpass_freq: int = 0
+        # Set by /skip, so that `repeat` doesn't play the skipped track again.
+        self.skipped = False
+        # Held while the next track is loading, so that only one is started at a time.
+        self.lock = asyncio.Lock()
         # Circuit breaker for _play_next: without this, `repeat`/`repeat_queue` would
         # retry a permanently broken track (e.g. a taken-down video) forever, recursing
         # without bound instead of ever reaching an empty queue.
@@ -265,9 +268,13 @@ async def ensure_voice(ctx: commands.Context):
     if ctx.guild is None:
         raise commands.NoPrivateMessage()
 
-    # These are commands that require the bot to join a voice channel (i.e. initiating playback).
+    # These are commands that require the bot to join a voice channel (i.e. connecting or initiating playback).
     # Commands such as volume/skip etc don't require the bot to be in a voice channel so don't need listing here.
-    should_connect = ctx.command.name in ('play', 'horror', 'fight', 'travel', 'tavern')
+    should_connect = ctx.command.name in ('play', 'connect', 'horror', 'fight', 'travel', 'tavern')
+    if should_connect:
+        # Connecting and looking up tracks can take longer than the 3 seconds Discord
+        # waits for an answer to a slash command. This extends it to 15 minutes.
+        await ctx.defer()
 
     voice_client = ctx.voice_client
 
@@ -305,68 +312,9 @@ class Music(commands.Cog, name="music"):
         # garbage collected mid-flight.
         self._prefetch_tasks: set[asyncio.Task] = set()
 
-    async def cog_load(self):
-        self.update_ytdlp.start()
-
     async def cog_unload(self):
-        self.update_ytdlp.cancel()
         for task in self._prefetch_tasks:
             task.cancel()
-
-    @tasks.loop(hours=12)
-    async def update_ytdlp(self):
-        """
-        Upgrades yt-dlp and its PO-token plugin in place (on startup and every 12
-        hours after). Since extraction runs yt-dlp as a subprocess, the new version
-        is used on the very next song - site breakage heals itself without
-        redeploying the bot.
-        """
-        before = await self._ytdlp_version()
-
-        command = [sys.executable, '-m', 'pip', 'install', '--upgrade', '--quiet']
-        if sys.prefix == sys.base_prefix:
-            # Not in a virtualenv (e.g. the Docker container, which runs as a non-root
-            # user): install into the user site, which is writable and shadows the
-            # system-wide copy.
-            command.append('--user')
-        command += ['yt-dlp', 'bgutil-ytdlp-pot-provider']
-
-        try:
-            process = await asyncio.create_subprocess_exec(
-                *command,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            _, stderr = await asyncio.wait_for(process.communicate(), 300)
-        except asyncio.TimeoutError:
-            process.kill()
-            await process.wait()
-            self.bot.logger.warning('yt-dlp self-update timed out')
-            return
-        except OSError as exc:
-            self.bot.logger.warning(f'yt-dlp self-update failed to start: {exc}')
-            return
-
-        if process.returncode != 0:
-            self.bot.logger.warning(f'yt-dlp self-update failed: {_last_error_line(stderr)}')
-            return
-
-        after = await self._ytdlp_version()
-        if after != before:
-            self.bot.logger.info(f'yt-dlp updated: {before} -> {after}')
-
-    async def _ytdlp_version(self) -> str:
-        try:
-            async with _ytdlp_slots:
-                process = await asyncio.create_subprocess_exec(
-                    sys.executable, '-m', 'yt_dlp', '--version',
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL,
-                )
-                stdout, _ = await asyncio.wait_for(process.communicate(), 60)
-            return stdout.decode().strip() or 'unknown'
-        except (OSError, asyncio.TimeoutError):
-            return 'unknown'
 
     def get_state(self, guild_id: int) -> GuildMusicState:
         state = self.guild_states.get(guild_id)
@@ -477,6 +425,18 @@ class Music(commands.Cog, name="music"):
             await channel.send(content)
 
     async def _play_next(self, guild_id: int):
+        """Starts the next track, unless one is already playing by the time it's our turn."""
+        state = self.guild_states.get(guild_id)
+        if state is None:
+            return
+        async with state.lock:
+            guild = self.bot.get_guild(guild_id)
+            voice_client = guild.voice_client if guild else None
+            if voice_client is None or voice_client.is_playing() or voice_client.is_paused():
+                return
+            await self._advance_queue(guild_id)
+
+    async def _advance_queue(self, guild_id: int):
         state = self.guild_states.get(guild_id)
         guild = self.bot.get_guild(guild_id)
 
@@ -493,7 +453,8 @@ class Music(commands.Cog, name="music"):
                     "⚠ | Wiederholung wurde deaktiviert, da ein Track wiederholt nicht geladen werden konnte."
                 )
 
-        if state.repeat and state.current is not None:
+        skipped, state.skipped = state.skipped, False
+        if state.repeat and state.current is not None and not skipped:
             track = state.current
         else:
             if state.repeat_queue and state.current is not None:
@@ -513,15 +474,18 @@ class Music(commands.Cog, name="music"):
             except Exception as exc:
                 state.consecutive_failures += 1
                 await self._notify(guild, state, f"⚠ | Konnte `{track.title}` nicht laden: {exc}")
-                return await self._play_next(guild_id)
+                return await self._advance_queue(guild_id)
 
         stream_url = info.get('url') if info else None
         if not stream_url:
             state.consecutive_failures += 1
             await self._notify(guild, state, f"⚠ | Konnte keinen Stream für `{track.title}` finden.")
-            return await self._play_next(guild_id)
+            return await self._advance_queue(guild_id)
 
         state.consecutive_failures = 0
+
+        if guild.voice_client is None:
+            return  # Disconnected while the track was loading
 
         # Some extractors (e.g. SoundCloud) don't include a title in the flat listing
         # used by resolve_tracks(), only in the full extraction done here.
@@ -614,7 +578,9 @@ class Music(commands.Cog, name="music"):
 
         embed = discord.Embed(color=discord.Color.blurple(), title='Low Pass Filter')
 
-        state.lowpass_freq = strength
+        # FFmpeg expects the frequency above which everything is cut off. Pitch is
+        # perceived logarithmically: 0 -> 20 kHz (inaudible change), 100 -> 200 Hz.
+        state.lowpass_freq = round(20000 * 0.01 ** (strength / 100)) if strength else 0
         if strength == 0.0:
             embed.description = 'Disabled **Low Pass Filter**'
         else:
@@ -652,6 +618,8 @@ class Music(commands.Cog, name="music"):
         # The necessary voice channel checks are handled in "ensure_voice."
         # We don't need to duplicate code checking them again.
 
+        if voice_client.is_playing() or voice_client.is_paused():
+            self.get_state(ctx.guild.id).skipped = True
         # Stopping the current source triggers the `after` callback, which advances the queue.
         voice_client.stop()
         await ctx.send('⏭ | Skipped.')

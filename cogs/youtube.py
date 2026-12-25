@@ -305,6 +305,7 @@ class YouTubeSubscribeModal(discord.ui.Modal, title="Subscribe to YouTube Channe
                     )
                     return await interaction.response.send_message(embed=embed, ephemeral=True)
                 role_id = role.id
+                mentionable = role.mentionable and role_id != self.guild.id
                 role_mention = role.mention
             except ValueError:
                 embed = discord.Embed(
@@ -315,6 +316,16 @@ class YouTubeSubscribeModal(discord.ui.Modal, title="Subscribe to YouTube Channe
         else:
             role_id = self.guild.id  # The ID of @everyone
             role_mention = "@everyone"
+            mentionable = False
+
+        # The bot pings on behalf of the user, so they need the permission themselves
+        if not mentionable and not channel.permissions_for(interaction.user).mention_everyone:
+            embed = discord.Embed(
+                description=f"❌ You are not allowed to ping {role_mention} in {channel.mention}! "
+                "Enter the ID of a role you may ping. Leaving it empty means @everyone.",
+                color=0xE02B2B,
+            )
+            return await interaction.response.send_message(embed=embed, ephemeral=True)
 
         # Looking the channel up can take longer than the 3 seconds Discord allows
         await interaction.response.defer(ephemeral=True, thinking=True)

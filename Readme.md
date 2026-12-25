@@ -52,6 +52,7 @@ a setting.
 | `/settings channel welcome_channel`   | Where join and leave messages go (default: the system channel)                   |
 | `/settings channel klopf_channel`     | Where klopf reminders go                                                         |
 | `/settings channel birthday_channel`  | Where birthdays are announced                                                    |
+| `/settings timezone Europe/Berlin`    | The timezone for klopf and birthdays (default: German time)                      |
 | `/settings message ...`               | The welcome, leave, klopf and birthday messages, `{member}` inserts the member   |
 
 After updating the bot, run the `sync global` prefix command once to register new slash

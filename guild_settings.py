@@ -1,5 +1,8 @@
 """The settings every server can change with /settings, and their defaults."""
 
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
 import discord
 
 ROLE_SETTINGS = {
@@ -20,8 +23,23 @@ MESSAGE_SETTINGS = {
     "birthday_message": "🎂 Alles Gute zum Geburtstag, {member}!",
 }
 
+# Decides when to klopf and when birthdays are announced.
+TIMEZONE_SETTING = "timezone"
+DEFAULT_TIMEZONE = "Europe/Berlin"
+
 # Configured messages may ping the member, but never a role or @everyone.
 MEMBER_MENTIONS = discord.AllowedMentions(everyone=False, roles=False, users=True)
+
+
+def local_now(settings: dict[str, str], now: datetime | None = None) -> datetime:
+    """
+    Returns the time in the timezone of a server.
+
+    :param settings: The settings of the server.
+    :param now: The (timezone-aware) time to convert. Default is the current time.
+    """
+    timezone = ZoneInfo(settings.get(TIMEZONE_SETTING, DEFAULT_TIMEZONE))
+    return (now or discord.utils.utcnow()).astimezone(timezone)
 
 
 def render_message(settings: dict[str, str], key: str, member: str = "") -> str:

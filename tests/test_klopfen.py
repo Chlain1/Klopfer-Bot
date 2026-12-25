@@ -1,4 +1,5 @@
 import unittest
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -9,13 +10,10 @@ KLOPF_ROLE = 100
 DONE_ROLE = 200
 
 
-class FixedDatetime:
-    def __init__(self, hour, minute):
-        self._hour = hour
-        self._minute = minute
-
-    def now(self):
-        return SimpleNamespace(hour=self._hour, minute=self._minute)
+def at(hour, minute):
+    """Sets the current time, given in UTC on a winter day."""
+    now = datetime(2026, 1, 1, hour, minute, tzinfo=timezone.utc)
+    return patch("guild_settings.discord.utils.utcnow", return_value=now)
 
 
 class TestKlopfenCog(unittest.IsolatedAsyncioTestCase):
@@ -61,7 +59,7 @@ class TestKlopfenCog(unittest.IsolatedAsyncioTestCase):
     async def test_klopf_twice_is_wrong(self):
         member = DummyMember(user_id=1, roles=self.roles)
         context = DummyContext(guild=DummyGuild(roles=self.roles), author=member)
-        with patch("cogs.klopfen.datetime", new=FixedDatetime(10, 10)):
+        with at(9, 10):
             await self.cog.klopf.callback(self.cog, context)
         self.assertEqual((await self.database.get_leaderboard(1))[0]["score"], -5)
 
@@ -69,7 +67,7 @@ class TestKlopfenCog(unittest.IsolatedAsyncioTestCase):
         member = DummyMember(user_id=1, roles=self.roles[:1])
         guild = DummyGuild(roles=self.roles)
         context = DummyContext(guild=guild, author=member)
-        with patch("cogs.klopfen.datetime", new=FixedDatetime(10, 10)):
+        with at(9, 10):
             await self.cog.klopf.callback(self.cog, context)
         embed = context.send.call_args.kwargs["embed"]
         self.assertIn("richtig geklopft", embed.description)
@@ -80,10 +78,19 @@ class TestKlopfenCog(unittest.IsolatedAsyncioTestCase):
         member = DummyMember(user_id=1, roles=self.roles[:1])
         guild = DummyGuild(roles=self.roles)
         context = DummyContext(guild=guild, author=member)
-        with patch("cogs.klopfen.datetime", new=FixedDatetime(10, 9)):
+        with at(9, 9):
             await self.cog.klopf.callback(self.cog, context)
         embed = context.send.call_args.kwargs["embed"]
         self.assertIn("falsch", embed.description)
+
+    async def test_klopf_uses_timezone_of_server(self):
+        member = DummyMember(user_id=1, roles=self.roles[:1])
+        context = DummyContext(guild=DummyGuild(roles=self.roles), author=member)
+        await self.database.set_setting(1, "timezone", "Asia/Kolkata")  # UTC+5:30
+        for now, score in ((at(9, 10), -5), (at(9, 45), -4)):  # 14:40 and 15:15
+            with now:
+                await self.cog.klopf.callback(self.cog, context)
+            self.assertEqual((await self.database.get_leaderboard(1))[0]["score"], score)
 
     async def test_klopf_not_participating(self):
         member = DummyMember(user_id=1, roles=[])

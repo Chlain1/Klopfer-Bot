@@ -1,15 +1,26 @@
 from typing import Literal
+from zoneinfo import available_timezones
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 from discord.ext.commands import Context
 
-from guild_settings import CHANNEL_SETTINGS, MESSAGE_SETTINGS, ROLE_SETTINGS
+from guild_settings import (
+    CHANNEL_SETTINGS,
+    DEFAULT_TIMEZONE,
+    MESSAGE_SETTINGS,
+    ROLE_SETTINGS,
+    TIMEZONE_SETTING,
+    local_now,
+)
 
 RoleSetting = Literal[tuple(ROLE_SETTINGS)]
 ChannelSetting = Literal[tuple(CHANNEL_SETTINGS)]
 MessageSetting = Literal[tuple(MESSAGE_SETTINGS)]
+
+# Lowercase name -> name, so that users don't have to care about the case
+TIMEZONES = {name.lower(): name for name in sorted(available_timezones())}
 
 
 def role_problem(
@@ -69,8 +80,8 @@ class Settings(commands.Cog, name="settings"):
         current = await self.bot.database.get_settings(context.guild.id)
         embed = discord.Embed(
             title="Settings",
-            description="Change them with `/settings role`, `/settings channel` and "
-            "`/settings message`. Leave out the value to reset a setting.",
+            description="Change them with `/settings role`, `/settings channel`, "
+            "`/settings message` and `/settings timezone`. Leave out the value to reset a setting.",
             color=0xBEBEFE,
         )
         for key, description in ROLE_SETTINGS.items():
@@ -81,6 +92,13 @@ class Settings(commands.Cog, name="settings"):
             embed.add_field(name=key, value=f"{description}\n{value}", inline=False)
         for key, default in MESSAGE_SETTINGS.items():
             embed.add_field(name=key, value=current.get(key, default), inline=False)
+        embed.add_field(
+            name=TIMEZONE_SETTING,
+            value="Decides when to klopf and when birthdays are announced\n"
+            f"{current.get(TIMEZONE_SETTING, DEFAULT_TIMEZONE)} "
+            f"(now {local_now(current):%H:%M})",
+            inline=False,
+        )
         await context.send(embed=embed)
 
     @settings.command(name="role", description="Set or reset a role of this server.")
@@ -165,6 +183,42 @@ class Settings(commands.Cog, name="settings"):
         :param text: The new text, or None to reset the setting.
         """
         await self.save(context, setting, text, f"\n{text}")
+
+    @settings.command(
+        name="timezone", description="Set or reset the timezone of this server."
+    )
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    @app_commands.describe(
+        name="For example Europe/Berlin. Leave empty to reset to German time."
+    )
+    async def set_timezone(self, context: Context, name: str | None = None) -> None:
+        """
+        Set or reset the timezone used for the klopf and for birthdays.
+
+        :param context: The hybrid command context.
+        :param name: The IANA name of the timezone, or None to reset the setting.
+        """
+        if name is None:
+            return await self.save(context, TIMEZONE_SETTING, None, "")
+        timezone = TIMEZONES.get(name.strip().lower())
+        if timezone is None:
+            return await self.refuse(
+                context, "I don't know this timezone. Use a name like `Europe/Berlin`."
+            )
+        now = local_now({TIMEZONE_SETTING: timezone})
+        await self.save(
+            context, TIMEZONE_SETTING, timezone, f"{timezone} (now {now:%H:%M})"
+        )
+
+    @set_timezone.autocomplete("name")
+    async def suggest_timezones(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        search = current.strip().lower().replace(" ", "_")
+        matches = [name for key, name in TIMEZONES.items() if search in key]
+        # Discord shows at most 25
+        return [app_commands.Choice(name=name, value=name) for name in matches[:25]]
 
 
 async def setup(bot) -> None:

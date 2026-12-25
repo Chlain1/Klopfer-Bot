@@ -4,6 +4,7 @@ import os
 import tempfile
 import unittest
 import runpy
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -12,6 +13,12 @@ from discord.ext import commands
 
 import bot as bot_module
 from tests.helpers import DummyChannel, DummyContext, DummyGuild, DummyMember, DummyMessage, DummyRole, DummyUser, open_database
+
+
+def at(hour, minute, month=1, **kwargs):
+    """Sets the current time, given in UTC."""
+    now = datetime(2026, month, 1, hour, minute, tzinfo=timezone.utc, **kwargs)
+    return patch("bot.discord.utils.utcnow", return_value=now)
 
 
 class TestBot(unittest.IsolatedAsyncioTestCase):
@@ -140,10 +147,24 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
         await bot.database.set_setting(2, "klopf_message", "Klopf!")
         await bot.database.set_setting(3, "klopf_channel", "31")  # Deleted channel
         channels[11].send.side_effect = discord.HTTPException(MagicMock(), "no")
-        await bot.send_periodic_message.coro(bot)
+        with at(12, 13):
+            await bot.send_periodic_message.coro(bot)
+        channels[11].send.assert_not_awaited()
+        with at(12, 13, second=59, microsecond=999000):  # Woken up early for 13:14
+            await bot.send_periodic_message.coro(bot)
         channels[11].send.assert_awaited_once()
         embed = channels[21].send.call_args.kwargs["embed"]
         self.assertEqual(embed.description, "Klopf!")
+
+        await bot.database.set_setting(2, "timezone", "UTC")
+        channels[21].send.reset_mock()
+        for now, count in ((at(12, 14), 0), (at(12, 13), 1)):
+            with now:
+                await bot.send_periodic_message.coro(bot)
+            self.assertEqual(channels[21].send.await_count, count)
+        with at(12, 15, month=7):  # Daylight saving time, 14:15
+            await bot.send_periodic_message.coro(bot)
+        self.assertEqual(channels[11].send.await_count, 3)
 
     async def test_did_you_klopf(self):
         bot = bot_module.DiscordBot()
@@ -168,7 +189,11 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
         )
         bot.get_guild = guilds.get
 
-        await bot.check_time.coro(bot)
+        with at(12, 13):  # Klopf time, 13:13 in Germany
+            await bot.check_time.coro(bot)
+        guilds[1].members[0].remove_roles.assert_not_awaited()
+        with at(12, 12):
+            await bot.check_time.coro(bot)
         for guild_id in (1, 2):
             with_role, without_role = guilds[guild_id].members
             with_role.remove_roles.assert_awaited_once()

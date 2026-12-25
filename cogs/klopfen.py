@@ -1,7 +1,8 @@
 import discord
 from discord.ext import commands
 from discord.ext.commands import Context
-from datetime import datetime
+
+from guild_settings import local_now
 
 
 # Discord doesn't allow more fields in one embed
@@ -79,7 +80,8 @@ class Klopf(commands.Cog, name="klopf"):
 
         member = context.author
         if klopf_role in member.roles:
-            currentTime = datetime.now()
+            settings = await self.bot.database.get_settings(context.guild.id)
+            currentTime = local_now(settings)
             hour = currentTime.hour
             minute = currentTime.minute
             hourStr = str(hour).zfill(2)

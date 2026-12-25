@@ -12,12 +12,27 @@ from tests.helpers import DummyContext, DummyInteraction, DummyUser
 
 class TestFunCog(unittest.IsolatedAsyncioTestCase):
     async def test_choice_buttons(self):
-        choice = Choice()
+        choice = Choice(user_id=123)
         interaction = DummyInteraction()
+        interaction.response.defer = AsyncMock()
         await choice.children[0].callback(interaction)
         self.assertEqual(choice.value, "heads")
         await choice.children[1].callback(interaction)
         self.assertEqual(choice.value, "tails")
+        self.assertEqual(interaction.response.defer.await_count, 2)
+
+        self.assertTrue(await choice.interaction_check(interaction))
+        stranger = DummyInteraction(user=DummyUser(user_id=2))
+        self.assertFalse(await choice.interaction_check(stranger))
+        stranger.response.send_message.assert_awaited_once()
+
+    async def test_coinflip_timeout(self):
+        cog = Fun(MagicMock())
+        context = DummyContext()
+        with patch("cogs.fun.Choice.wait", new=AsyncMock()):
+            await cog.coinflip.callback(cog, context)
+        embed = context.send.return_value.edit.call_args.kwargs["embed"]
+        self.assertIn("in time", embed.description)
 
     async def test_rps_draw(self):
         select = RockPaperScissors()

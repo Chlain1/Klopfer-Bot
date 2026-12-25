@@ -62,21 +62,30 @@ def render_jiggle(image_bytes: bytes) -> bytes:
 
 
 class Choice(discord.ui.View):
-    def __init__(self) -> None:
+    def __init__(self, user_id: int) -> None:
         super().__init__()
+        self.user_id = user_id
         self.value = None
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id == self.user_id:
+            return True
+        await interaction.response.send_message("Not your coin.", ephemeral=True)
+        return False
 
     @discord.ui.button(label="Heads", style=discord.ButtonStyle.blurple)
     async def confirm(
-        self, button: discord.ui.Button, interaction: discord.Interaction
+        self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
+        await interaction.response.defer()  # The command edits the message
         self.value = "heads"
         self.stop()
 
     @discord.ui.button(label="Tails", style=discord.ButtonStyle.blurple)
     async def cancel(
-        self, button: discord.ui.Button, interaction: discord.Interaction
+        self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
+        await interaction.response.defer()
         self.value = "tails"
         self.stop()
 
@@ -176,12 +185,16 @@ class Fun(commands.Cog, name="fun"):
 
         :param context: The hybrid command context.
         """
-        buttons = Choice()
+        buttons = Choice(context.author.id)
         embed = discord.Embed(description="What is your bet?", color=0xBEBEFE)
         message = await context.send(embed=embed, view=buttons)
         await buttons.wait()  # We wait for the user to click a button.
         result = random.choice(["heads", "tails"])
-        if buttons.value == result:
+        if buttons.value is None:
+            embed = discord.Embed(
+                description="You didn't place a bet in time.", color=0xE02B2B
+            )
+        elif buttons.value == result:
             embed = discord.Embed(
                 description=f"Correct! You guessed `{buttons.value}` and I flipped the coin to `{result}`.",
                 color=0xBEBEFE,

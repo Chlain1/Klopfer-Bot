@@ -75,11 +75,27 @@ class TestSettingsCog(unittest.IsolatedAsyncioTestCase):
         await self.cog.settings.callback(self.cog, self.context)
         fields = {field.name: field.value for field in self.reply().fields}
         self.assertEqual(
-            set(fields), {*ROLE_SETTINGS, *CHANNEL_SETTINGS, *MESSAGE_SETTINGS}
+            set(fields), {*ROLE_SETTINGS, *CHANNEL_SETTINGS, *MESSAGE_SETTINGS, "timezone"}
         )
         self.assertIn("<@&50>", fields["join_role"])
+        self.assertIn("Europe/Berlin", fields["timezone"])
         self.assertIn("not set", fields["klopf_channel"])
         self.assertEqual(fields["leave_message"], "Bye {member}")
+
+    async def test_timezone(self):
+        async def set_timezone(name):
+            await self.cog.set_timezone.callback(self.cog, self.context, name)
+            return await self.database.get_setting(1, "timezone")
+
+        self.assertEqual(await set_timezone(" america/new_york "), "America/New_York")
+        for name in ("Mars/Olympus", "../../etc/passwd", ""):
+            self.assertEqual(await set_timezone(name), "America/New_York")
+            self.assertIn("don't know", self.reply().description)
+        self.assertIsNone(await set_timezone(None))
+
+        choices = await self.cog.suggest_timezones(None, "new y")
+        self.assertEqual([choice.value for choice in choices], ["America/New_York"])
+        self.assertEqual(len(await self.cog.suggest_timezones(None, "")), 25)
 
     async def test_setup(self):
         bot = AsyncMock()

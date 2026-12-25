@@ -37,8 +37,8 @@ class TestBirthdayCog(unittest.IsolatedAsyncioTestCase):
 
     async def announce(self, *now):
         self.channel.send.reset_mock()
-        with patch("cogs.birthday.datetime") as fake:
-            fake.now.return_value = datetime(*now)
+        with patch("cogs.birthday.local_now") as fake:
+            fake.return_value = datetime(*now)
             await self.cog.announce_birthdays.coro(self.cog)
         return self.channel.send.await_count
 
@@ -63,8 +63,8 @@ class TestBirthdayCog(unittest.IsolatedAsyncioTestCase):
     async def test_list_starts_with_next_birthday(self):
         await self.database.set_birthday(1, 1, 1, 5)
         await self.database.set_birthday(1, 2, 12, 24)
-        with patch("cogs.birthday.datetime") as fake:
-            fake.now.return_value = datetime(2026, 12, 20)
+        with patch("cogs.birthday.local_now") as fake:
+            fake.return_value = datetime(2026, 12, 20)
             reply = await self.run_command(self.cog.birthday)
         self.assertLess(reply.index("<@2>"), reply.index("<@1>"))
 

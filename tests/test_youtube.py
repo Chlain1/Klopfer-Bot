@@ -27,8 +27,11 @@ class TestYouTubeCog(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.database.close)
         self.channel = DummyChannel(60)
         self.channel.mention = "<#60>"
+        self.channel.permissions_for = lambda member: self.permissions
+        self.permissions = discord.Permissions(mention_everyone=True)
         role = DummyRole(role_id=70)
         role.mention = "<@&70>"
+        role.mentionable = False
         self.guild = DummyGuild(1, roles=[role], channels=[self.channel])
         self.bot = SimpleNamespace(
             database=self.database,
@@ -138,6 +141,7 @@ class TestYouTubeCog(unittest.IsolatedAsyncioTestCase):
         modal.discord_channel._value = channel
         modal.role_id._value = role
         interaction = SimpleNamespace(
+            user=None,
             response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
             followup=SimpleNamespace(send=AsyncMock()),
         )
@@ -165,6 +169,22 @@ class TestYouTubeCog(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Could not find", await self.submit())
         self.assertEqual(await self.check(1), [])
         self.assertEqual(await self.check(1, 2), ["v2"])
+
+    async def test_subscribe_needs_permission_to_ping(self):
+        everyone = DummyRole(role_id=1)  # Has the ID of the server
+        everyone.mention, everyone.mentionable = "@everyone", True
+        self.guild.roles.append(everyone)
+        with patch("cogs.youtube.resolve_channel_id", AsyncMock(return_value=CHANNEL_ID)):
+            with patch("cogs.youtube.fetch_videos", AsyncMock(return_value=[])):
+                self.permissions = discord.Permissions(manage_guild=True)
+                for role in ("", "1", "70"):
+                    self.assertIn("not allowed", await self.submit(role=role))
+                self.assertEqual(await self.database.get_youtube_subscriptions(1), [])
+                self.guild.roles[0].mentionable = True
+                self.assertIn("Successfully", await self.submit(role="70"))
+                self.permissions = discord.Permissions(mention_everyone=True)
+                await self.database.remove_youtube_subscription(1, "@a")
+                self.assertIn("Successfully", await self.submit())
 
     async def test_list(self):
         context = DummyContext(guild=self.guild)

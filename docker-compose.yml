@@ -20,12 +20,13 @@ services:
     networks:
       - klopfer-network
 
+  # Keep the version the same as bgutil-ytdlp-pot-provider in requirements.txt.
   # Generates YouTube "PO tokens" on demand for yt-dlp (bgutil-ytdlp-pot-provider
   # plugin). Only reachable inside the compose network. If this service is down,
   # music keeps working - YouTube may then just refuse some requests, in which case
   # searches fall back to SoundCloud automatically.
   pot-provider:
-    image: brainicism/bgutil-ytdlp-pot-provider:latest
+    image: brainicism/bgutil-ytdlp-pot-provider:2.0.2
     restart: unless-stopped
     networks:
       - klopfer-network

@@ -10,6 +10,7 @@ from discord.ext import commands
 from cogs.music import (
     MAX_QUEUE_TRACKS,
     MAX_YTDLP_PROCESSES,
+    YTDLP_COMMON_ARGS,
     ExtractionError,
     GuildMusicState,
     Music,
@@ -139,13 +140,16 @@ class TestEnsureVoice(unittest.IsolatedAsyncioTestCase):
         voice_channel.connect.assert_awaited()
 
     async def test_connects_successfully(self):
-        guild = DummyGuild()
-        voice_channel = DummyVoiceChannel(guild)
-        ctx = DummyContext(bot=DummyBot(), guild=guild, command_name="play")
-        ctx.author.voice = DummyVoice(voice_channel)
-        ctx.voice_client = None
-        await ensure_voice(ctx)
-        voice_channel.connect.assert_awaited()
+        for command_name in ("play", "connect"):
+            guild = DummyGuild()
+            voice_channel = DummyVoiceChannel(guild)
+            ctx = DummyContext(bot=DummyBot(), guild=guild, command_name=command_name)
+            ctx.author.voice = DummyVoice(voice_channel)
+            ctx.voice_client = None
+            # Discord has to be answered before the slow part
+            voice_channel.connect.side_effect = ctx.defer.assert_awaited_once
+            await ensure_voice(ctx)
+            voice_channel.connect.assert_awaited()
 
     async def test_wrong_channel(self):
         guild = DummyGuild()
@@ -594,7 +598,10 @@ class TestMusicCog(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cog.get_state(ctx.guild.id).lowpass_freq, 0.0)
 
         await cog.lowpass.callback(cog, ctx, strength=1000)
-        self.assertEqual(cog.get_state(ctx.guild.id).lowpass_freq, 100)
+        self.assertEqual(cog.get_state(ctx.guild.id).lowpass_freq, 200)
+
+        await cog.lowpass.callback(cog, ctx, strength=50)
+        self.assertEqual(cog.get_state(ctx.guild.id).lowpass_freq, 2000)
 
     async def test_disconnect(self):
         bot, cog = self.make_cog()
@@ -934,31 +941,71 @@ class TestMusicCog(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("lowpass=f=50", ffmpeg.call_args.kwargs["options"])
 
-    async def test_update_ytdlp_logs_version_change(self):
+    async def test_concurrent_play_next_starts_one_track(self):
         bot, cog = self.make_cog()
-        process = make_process(returncode=0)
-        versions = iter(["2026.01.01", "2026.07.01"])
-        with patch("cogs.music.asyncio.create_subprocess_exec", AsyncMock(return_value=process)):
-            with patch.object(cog, "_ytdlp_version", AsyncMock(side_effect=lambda: next(versions))):
-                await cog.update_ytdlp.coro(cog)
-        bot.logger.info.assert_called_once()
-        self.assertIn("2026.07.01", bot.logger.info.call_args.args[0])
+        vc = DummyVoiceClient(SimpleNamespace(id=1))
+        vc.play.side_effect = lambda *args, **kwargs: setattr(vc, "_playing", True)
+        bot.get_guild = MagicMock(
+            return_value=SimpleNamespace(voice_client=vc, get_channel=MagicMock(return_value=None))
+        )
+        state = cog.get_state(1)
+        tracks = [
+            Track(query=q, title=q, webpage_url=q, duration=1, requester=1) for q in ("a", "b")
+        ]
+        state.queue.extend(tracks)
 
-    async def test_update_ytdlp_logs_failure(self):
+        async def extract(query):
+            await asyncio.sleep(0.01)
+            return {"url": "https://stream"}
+
+        with patch("cogs.music._extract_stream", side_effect=extract):
+            with patch("cogs.music.discord.FFmpegPCMAudio"):
+                await asyncio.gather(cog._play_next(1), cog._play_next(1))
+                await self.drain_prefetch(cog)
+        vc.play.assert_called_once()
+        self.assertIs(state.current, tracks[0])
+        self.assertEqual(state.queue, tracks[1:])
+
+    async def test_play_next_disconnected_while_loading(self):
         bot, cog = self.make_cog()
-        process = make_process(returncode=1, stderr=b"ERROR: no network")
-        with patch("cogs.music.asyncio.create_subprocess_exec", AsyncMock(return_value=process)):
-            with patch.object(cog, "_ytdlp_version", AsyncMock(return_value="2026.01.01")):
-                await cog.update_ytdlp.coro(cog)
-        bot.logger.warning.assert_called_once()
+        guild = SimpleNamespace(
+            voice_client=DummyVoiceClient(SimpleNamespace(id=1)),
+            get_channel=MagicMock(return_value=None),
+        )
+        bot.get_guild = MagicMock(return_value=guild)
+        cog.get_state(1).queue.append(Track(query="q", title="t", webpage_url="u", duration=1, requester=1))
 
-    async def test_cog_load_and_unload_manage_update_task(self):
-        _, cog = self.make_cog()
-        with patch.object(cog, "update_ytdlp") as loop_mock:
-            await cog.cog_load()
-            loop_mock.start.assert_called_once()
-            await cog.cog_unload()
-            loop_mock.cancel.assert_called_once()
+        async def extract(query):
+            guild.voice_client = None
+            return {"url": "https://stream"}
+
+        with patch("cogs.music._extract_stream", side_effect=extract):
+            await cog._play_next(1)
+
+    async def test_skip_while_repeating_plays_next_track(self):
+        bot, cog = self.make_cog()
+        guild = DummyGuild()
+        vc = guild.voice_client = DummyVoiceClient(SimpleNamespace(id=1))
+        vc._playing = True
+        vc.stop.side_effect = lambda: setattr(vc, "_playing", False)
+        bot.get_guild = MagicMock(return_value=guild)
+        ctx = DummyContext(bot=bot, guild=guild)
+        ctx.voice_client = vc
+        state = cog.get_state(guild.id)
+        first, second = (
+            Track(query=q, title=q, webpage_url=q, duration=1, requester=1) for q in ("a", "b")
+        )
+        state.current, state.repeat, state.queue = first, True, [second]
+        await cog.skip.callback(cog, ctx)
+        with patch("cogs.music._extract_stream", AsyncMock(return_value={"url": "https://stream"})):
+            with patch("cogs.music.discord.FFmpegPCMAudio"):
+                await cog._play_next(guild.id)
+                self.assertIs(state.current, second)
+                await cog._play_next(guild.id)  # Still repeating
+        self.assertIs(state.current, second)
+
+    def test_verifies_certificates(self):
+        self.assertNotIn("--no-check-certificates", YTDLP_COMMON_ARGS)
 
     async def test_setup(self):
         bot = DummyBot()

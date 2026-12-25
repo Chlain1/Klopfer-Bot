@@ -6,7 +6,6 @@ Description:
 Version: 6.5.0
 """
 
-import datetime
 import json
 import logging
 import os
@@ -14,7 +13,7 @@ import platform
 import random
 import sys
 import asyncio
-from datetime import datetime, time, timedelta
+from datetime import time, timedelta
 
 import discord
 from discord.ext import commands, tasks
@@ -22,18 +21,16 @@ from discord.ext.commands import Context, bot
 from dotenv import load_dotenv
 
 from database import DatabaseManager
-from guild_settings import MEMBER_MENTIONS, render_message
+from guild_settings import MEMBER_MENTIONS, local_now, render_message
 
 
-LOCAL_TIMEZONE = datetime.now().astimezone().tzinfo
-CHECK_TIMES = [
-    time(hour, (hour - 1) % 60, tzinfo=LOCAL_TIMEZONE)
-    for hour in range(1, 24)
-] + [time(23, 59, tzinfo=LOCAL_TIMEZONE)]
-PERIODIC_MESSAGE_TIMES = [
-    time(hour, hour + 1, tzinfo=LOCAL_TIMEZONE)
-    for hour in range(23)
-]
+# The klopf loops run every minute, because the time differs between servers. These are
+# the (hour, minute) in the timezone of a server at which they do something.
+EVERY_MINUTE = [time(hour, minute) for hour in range(24) for minute in range(60)]
+# asyncio may wake a loop up slightly too early, when it's still the previous minute.
+WAKE_UP_TOLERANCE = timedelta(seconds=1)
+CHECK_TIMES = {(hour, hour - 1) for hour in range(1, 24)} | {(23, 59)}
+PERIODIC_MESSAGE_TIMES = {(hour, hour + 1) for hour in range(23)}
 
 # Load environment variables from .env file
 load_dotenv()
@@ -321,17 +318,21 @@ class DiscordBot(commands.Bot):
         else:
             raise error
 
-    @tasks.loop(time=PERIODIC_MESSAGE_TIMES)
+    @tasks.loop(time=EVERY_MINUTE)
     async def send_periodic_message(self):
+        now = discord.utils.utcnow() + WAKE_UP_TOLERANCE
         channels = await self.database.get_id_setting_by_guild("klopf_channel")
         for guild_id, channel_id in channels.items():
+            settings = await self.database.get_settings(guild_id)
+            local = local_now(settings, now)
+            if (local.hour, local.minute) not in PERIODIC_MESSAGE_TIMES:
+                continue
             channel = self.get_channel(channel_id)
             if channel is None:
                 self.logger.warning(
                     f"Klopf channel {channel_id} of server {guild_id} not found"
                 )
                 continue
-            settings = await self.database.get_settings(guild_id)
             embed = discord.Embed(description=render_message(settings, "klopf_message"))
             try:
                 await channel.send(embed=embed)
@@ -343,13 +344,17 @@ class DiscordBot(commands.Bot):
     async def did_you_klopf(self):
         self.send_periodic_message.start()
 
-    @tasks.loop(time=CHECK_TIMES)
+    @tasks.loop(time=EVERY_MINUTE)
     async def check_time(self):
         """
         Takes the "klopfed correctly" role away again in every server that uses it.
         """
+        now = discord.utils.utcnow() + WAKE_UP_TOLERANCE
         roles = await self.database.get_id_setting_by_guild("klopf_done_role")
         for guild_id, role_id in roles.items():
+            local = local_now(await self.database.get_settings(guild_id), now)
+            if (local.hour, local.minute) not in CHECK_TIMES:
+                continue
             guild = self.get_guild(guild_id)
             role = guild.get_role(role_id) if guild else None
             if role is None:

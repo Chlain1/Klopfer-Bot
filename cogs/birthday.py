@@ -1,14 +1,14 @@
 import calendar
-from datetime import date, datetime
+from datetime import date
 
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 from discord.ext.commands import Context
 
-from guild_settings import MEMBER_MENTIONS, render_message
+from guild_settings import MEMBER_MENTIONS, local_now, render_message
 
-# Nobody gets pinged before this hour (local time of the bot)
+# Nobody gets pinged before this hour (in the timezone of the server)
 ANNOUNCE_HOUR = 9
 
 # Embed descriptions are limited to 4096 characters, a line needs at most ~40
@@ -52,7 +52,8 @@ class Birthday(commands.Cog, name="birthday"):
 
         :param context: The hybrid command context.
         """
-        today = datetime.now().date()
+        settings = await self.bot.database.get_settings(context.guild.id)
+        today = local_now(settings).date()
         upcoming = sorted(
             (next_birthday(row["month"], row["day"], today), row["user_id"])
             for row in await self.bot.database.get_birthdays(context.guild.id)
@@ -132,9 +133,6 @@ class Birthday(commands.Cog, name="birthday"):
         Pings everyone whose birthday is today. Runs often and remembers who was
         pinged, so that a restart neither skips nor repeats a birthday.
         """
-        now = datetime.now()
-        if now.hour < ANNOUNCE_HOUR:
-            return
         channels = await self.bot.database.get_id_setting_by_guild("birthday_channel")
         for guild_id, channel_id in channels.items():
             guild = self.bot.get_guild(guild_id)
@@ -142,6 +140,9 @@ class Birthday(commands.Cog, name="birthday"):
             if channel is None:
                 continue
             settings = await self.bot.database.get_settings(guild_id)
+            now = local_now(settings)
+            if now.hour < ANNOUNCE_HOUR:
+                continue
             for row in await self.bot.database.get_birthdays(guild_id):
                 member = guild.get_member(row["user_id"])
                 if (
