@@ -8,10 +8,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from discord.ext import commands
 
 from cogs.music import (
+    MAX_QUEUE_TRACKS,
+    MAX_YTDLP_PROCESSES,
     ExtractionError,
     GuildMusicState,
     Music,
     Track,
+    _allowed_host,
     _last_error_line,
     _run_ytdlp,
     _extract_stream,
@@ -233,6 +236,72 @@ class TestRunYtdlp(unittest.IsolatedAsyncioTestCase):
         process.kill.assert_called_once()
 
 
+    async def run_and_get_args(self, *args):
+        process = make_process(stdout=b"{}")
+        with patch("cogs.music.asyncio.create_subprocess_exec", AsyncMock(return_value=process)) as exec_mock:
+            await _run_ytdlp(*args)
+        return exec_mock.call_args.args
+
+    async def test_target_is_never_an_option(self):
+        args = await self.run_and_get_args("-J", "--config-locations=1.log")
+        self.assertEqual(args[-2:], ("--", "--config-locations=1.log"))
+        self.assertIn("--ignore-config", args)
+
+    async def test_generic_extractor_only_for_short_links(self):
+        for target in ("ytsearch1:x", "https://youtu.be/a", "http://127.0.0.1/"):
+            self.assertIn("default,-generic", await self.run_and_get_args("-J", target))
+        args = await self.run_and_get_args("-J", "https://on.soundcloud.com/a")
+        self.assertNotIn("default,-generic", args)
+
+    async def test_limits_parallel_processes(self):
+        running = most = 0
+
+        async def communicate():
+            nonlocal running, most
+            running += 1
+            most = max(most, running)
+            await asyncio.sleep(0.01)
+            running -= 1
+            return b"{}", b""
+
+        process = make_process()
+        process.communicate = communicate
+        with patch("cogs.music._ytdlp_slots", asyncio.Semaphore(MAX_YTDLP_PROCESSES)):
+            with patch("cogs.music.asyncio.create_subprocess_exec", AsyncMock(return_value=process)):
+                await asyncio.gather(*(_run_ytdlp("-J", "query") for _ in range(6)))
+        self.assertEqual(most, 2)
+
+    async def test_kills_process_when_cancelled(self):
+        process = make_process()
+        process.communicate = MagicMock(side_effect=lambda: asyncio.sleep(3600))
+        with patch("cogs.music.asyncio.create_subprocess_exec", AsyncMock(return_value=process)):
+            task = asyncio.create_task(_run_ytdlp("-J", "query"))
+            await asyncio.sleep(0.01)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        process.kill.assert_called_once()
+
+
+class TestAllowedHost(unittest.TestCase):
+    def test_allowed(self):
+        for url in (
+            "https://www.youtube.com/watch?v=a", "http://youtu.be/a", "HTTPS://YouTube.com/a",
+            "https://on.soundcloud.com/a", "https://artist.bandcamp.com/track/a",
+        ):
+            self.assertIsNotNone(_allowed_host(url), url)
+
+    def test_refused(self):
+        for url in (
+            "http://127.0.0.1/", "http://localhost:4416", "http://pot-provider:4416/",
+            "http://169.254.169.254/latest", "http://[::1]/", "https://evil.com/youtube.com",
+            "https://youtube.com.evil.com/", "https://notyoutube.com/", "https://youtube.com@evil.com/",
+            "http://evil.com\\@youtube.com/", "https://youtube.com:8080/", "https://youtube.com:x/",
+            "file:///etc/passwd", "--exec=x", "ytsearch1:x", "http://[bad",
+        ):
+            self.assertIsNone(_allowed_host(url), url)
+
+
 class TestExtractStream(unittest.IsolatedAsyncioTestCase):
     async def test_unwraps_search_playlist(self):
         wrapped = {"entries": [None, {"title": "Song", "url": "https://stream"}]}
@@ -252,16 +321,16 @@ class TestExtractStream(unittest.IsolatedAsyncioTestCase):
 
 class TestTrackFromEntry(unittest.TestCase):
     def test_prefers_webpage_url(self):
-        entry = {"webpage_url": "https://example.com/a", "title": "A", "duration": 10}
+        entry = {"webpage_url": "https://soundcloud.com/a", "title": "A", "duration": 10}
         track = _track_from_entry(entry, requester_id=5)
-        self.assertEqual(track.query, "https://example.com/a")
-        self.assertEqual(track.webpage_url, "https://example.com/a")
+        self.assertEqual(track.query, "https://soundcloud.com/a")
+        self.assertEqual(track.webpage_url, "https://soundcloud.com/a")
         self.assertEqual(track.requester, 5)
 
     def test_falls_back_to_raw_url(self):
-        entry = {"url": "https://example.com/b", "title": "B"}
+        entry = {"url": "https://soundcloud.com/b", "title": "B"}
         track = _track_from_entry(entry, requester_id=5)
-        self.assertEqual(track.query, "https://example.com/b")
+        self.assertEqual(track.query, "https://soundcloud.com/b")
 
     def test_builds_youtube_url_from_id(self):
         entry = {"id": "abc123", "title": "C", "ie_key": "Youtube"}
@@ -274,12 +343,12 @@ class TestTrackFromEntry(unittest.TestCase):
         self.assertIsNone(track.query)
 
     def test_missing_title_defaults(self):
-        entry = {"url": "https://example.com/d"}
+        entry = {"url": "https://soundcloud.com/d"}
         track = _track_from_entry(entry, requester_id=5)
         self.assertEqual(track.title, "Unknown title")
 
     def test_keeps_search_query(self):
-        entry = {"url": "https://example.com/e", "title": "E"}
+        entry = {"url": "https://soundcloud.com/e", "title": "E"}
         track = _track_from_entry(entry, requester_id=5, search_query="some song")
         self.assertEqual(track.search_query, "some song")
 
@@ -436,6 +505,44 @@ class TestMusicCog(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ExtractionError):
                 await cog._resolve_stream_info(track)
         self.assertEqual(mock.call_count, 1)
+
+    async def test_resolve_tracks_refuses_other_sites(self):
+        _, cog = self.make_cog()
+        with patch("cogs.music._extract_flat", AsyncMock()) as extract:
+            with self.assertRaises(ExtractionError):
+                await cog.resolve_tracks("http://pot-provider:4416/", requester_id=1)
+        extract.assert_not_awaited()
+
+    async def test_resolve_tracks_drops_malicious_entries(self):
+        _, cog = self.make_cog()
+        info = {"title": "P", "entries": [
+            {"title": "a", "url": "--config-locations=1.log"},
+            {"title": "b", "webpage_url": "http://127.0.0.1/"},
+            {"title": "c", "url": "https://youtu.be/c"},
+        ]}
+        with patch("cogs.music._extract_flat", AsyncMock(return_value=info)):
+            tracks, _ = await cog.resolve_tracks("https://youtube.com/playlist?list=x", requester_id=1)
+        self.assertEqual([track.title for track in tracks], ["c"])
+
+    async def test_play_caps_queue(self):
+        bot, cog = self.make_cog()
+        ctx = DummyContext(bot=bot, guild=DummyGuild())
+        ctx.voice_client = DummyVoiceClient(SimpleNamespace(id=1))
+        ctx.voice_client._playing = True
+        tracks = [
+            Track(query="q", title="t", webpage_url="u", duration=1, requester=1) for _ in range(30)
+        ]
+        with patch.object(cog, "resolve_tracks", AsyncMock(return_value=(tracks, "P"))) as resolve:
+            for _ in range(3):
+                await cog.play.callback(cog, ctx, query="x")
+        self.assertEqual(len(cog.get_state(ctx.guild.id).queue), MAX_QUEUE_TRACKS)
+        self.assertEqual(resolve.await_count, 2)  # Not even looked up when full
+        self.assertIn("full", ctx.send.call_args.args[0])
+
+    async def test_play_cooldown(self):
+        for command in (Music.play, Music.horror, Music.fight, Music.travel, Music.tavern):
+            cooldown = command._buckets._cooldown
+            self.assertEqual((cooldown.rate, cooldown.per), (1, 2))
 
     async def test_play_no_tracks(self):
         bot, cog = self.make_cog()

@@ -129,7 +129,8 @@ class TestOwnerCog(unittest.IsolatedAsyncioTestCase):
         cog = Owner(bot)
         context = DummyContext(bot=bot)
         await cog.say.callback(cog, context, message="hi")
-        context.send.assert_awaited_with("hi")
+        self.assertEqual(context.send.call_args.args, ("hi",))
+        self.assertTrue(context.send.call_args.kwargs["allowed_mentions"].everyone)
 
     async def test_embed(self):
         bot = DummyBot()

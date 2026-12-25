@@ -151,6 +151,11 @@ class DiscordBot(commands.Bot):
             command_prefix=commands.when_mentioned_or(config["prefix"]),
             intents=intents,
             help_command=None,
+            # Texts like song titles must not ping anyone. Messages that are supposed
+            # to ping pass their own allowed_mentions.
+            allowed_mentions=discord.AllowedMentions(
+                everyone=False, roles=False, users=False
+            ),
             *args,
             **kwargs
         )
@@ -370,7 +375,8 @@ bot = DiscordBot()
 
 @bot.event
 async def on_message(message):
-    if message.author == bot.user:
+    # Other bots are ignored too, otherwise two bots could answer each other forever
+    if message.author == bot.user or message.author.bot:
         return
 
     if "crazy" in message.content.lower():

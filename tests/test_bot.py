@@ -183,6 +183,18 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
         await bot_module.on_message(message)
         message.reply.assert_awaited()
 
+    async def test_event_on_message_ignores_other_bots(self):
+        module_bot = bot_module.bot
+        module_bot._connection.user = DummyUser(user_id=999)
+        message = DummyMessage(author=DummyUser(bot=True), content="crazy")
+        message.reply = AsyncMock()
+        await bot_module.on_message(message)
+        message.reply.assert_not_awaited()
+
+    async def test_no_mentions_by_default(self):
+        mentions = bot_module.DiscordBot().allowed_mentions
+        self.assertFalse(mentions.everyone or mentions.roles or mentions.users)
+
     async def test_event_on_message_ignore_self(self):
         module_bot = bot_module.bot
         module_bot._connection.user = DummyUser(user_id=999)

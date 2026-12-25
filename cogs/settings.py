@@ -12,18 +12,20 @@ ChannelSetting = Literal[tuple(CHANNEL_SETTINGS)]
 MessageSetting = Literal[tuple(MESSAGE_SETTINGS)]
 
 
-def role_problem(context: Context, role: discord.Role) -> str | None:
+def role_problem(
+    guild: discord.Guild, author: discord.Member, role: discord.Role
+) -> str | None:
     """
-    Returns why a role can't be used for a setting, or None if it can.
+    Returns why the author can't let the bot hand out a role, or None if they can.
 
     The bot hands these roles out, so without the check of the author's own top role
-    the settings could be used to obtain roles the author has no power over.
+    the bot could be used to obtain roles the author has no power over.
     """
     if role.is_default() or role.managed:
         return "This role can't be given to members."
-    if role >= context.guild.me.top_role:
+    if role >= guild.me.top_role:
         return "This role is above my highest role, so I can't manage it."
-    if context.author.id != context.guild.owner_id and role >= context.author.top_role:
+    if author.id != guild.owner_id and role >= author.top_role:
         return "This role is not below your own highest role."
     return None
 
@@ -103,7 +105,7 @@ class Settings(commands.Cog, name="settings"):
         """
         if role is None:
             return await self.save(context, setting, None, "")
-        problem = role_problem(context, role)
+        problem = role_problem(context.guild, context.author, role)
         if problem:
             return await self.refuse(context, problem)
         await self.save(context, setting, str(role.id), role.mention)

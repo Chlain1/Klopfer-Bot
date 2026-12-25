@@ -2,6 +2,8 @@ import discord
 from discord.ext import commands
 from discord.ext.commands import Context
 
+from cogs.settings import role_problem
+
 
 class Selfroles(commands.Cog, name="selfroles"):
     def __init__(self, bot):
@@ -41,6 +43,9 @@ class Selfroles(commands.Cog, name="selfroles"):
 
         # Optional: allow adding one role directly via argument
         if role is not None:
+            problem = role_problem(context.guild, context.author, role)
+            if problem:
+                return await context.send(problem)
             await self.bot.database.add_self_role(context.guild.id, role.id)
             return await context.send(f"Added {role.mention} as self-assignable.")
 
@@ -52,7 +57,7 @@ class Selfroles(commands.Cog, name="selfroles"):
         view = RoleView(context, self, mode="admin")
         if not view.select.options:
             return await context.send(
-                "No assignable roles found (excludes @everyone, managed roles, and roles above my top role)."
+                "No assignable roles found (excludes @everyone, managed roles, and roles that aren't below both my and your top role)."
             )
         await context.send(embed=embed, view=view)
 
@@ -106,12 +111,8 @@ class RoleSelect(discord.ui.Select):
         guild = ctx.guild
         
         if mode == "admin":
-            # Admin mode: show all assignable roles from guild
-            me = guild.me
-            roles = [
-                r for r in guild.roles
-                if r != guild.default_role and not r.managed and (r < me.top_role)
-            ]
+            # Admin mode: show all roles the author may hand out
+            roles = [r for r in guild.roles if role_problem(guild, ctx.author, r) is None]
             roles = sorted(roles, key=lambda r: r.position, reverse=True)[:25]
             options = [
                 discord.SelectOption(label=r.name[:100], value=str(r.id))
@@ -147,15 +148,20 @@ class RoleSelect(discord.ui.Select):
             if interaction.user.id != self.ctx.author.id:
                 return await interaction.response.send_message("Not your menu.", ephemeral=True)
 
+            # Checked again, the menu stays open for minutes
+            if not interaction.permissions.manage_roles:
+                return await interaction.response.send_message("You are not allowed to do that.", ephemeral=True)
+
             names = []
             for rid in self.values:
-                await self.cog.bot.database.add_self_role(interaction.guild.id, int(rid))
                 r = interaction.guild.get_role(int(rid))
-                if r:
-                    names.append(r.name)
+                if r is None or role_problem(interaction.guild, interaction.user, r):
+                    continue
+                await self.cog.bot.database.add_self_role(interaction.guild.id, r.id)
+                names.append(r.name)
 
             await interaction.response.send_message(
-                f"Added as self-assignable: {', '.join(names)}" if names else "Updated.",
+                f"Added as self-assignable: {', '.join(names)}" if names else "No roles added.",
                 ephemeral=True,
             )
         else:

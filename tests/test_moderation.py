@@ -19,6 +19,21 @@ class DummyUser:
         return "User"
 
 
+def make_guild(members=()):
+    guild = DummyGuild(name="g", guild_id=1, members=list(members))
+    guild.owner_id = 1000
+    guild.fetch_member = AsyncMock(
+        side_effect=discord.NotFound(MagicMock(status=404), "unknown")
+    )
+    return guild
+
+
+def make_member(user_id, top_role):
+    member = DummyMember(user_id=user_id)
+    member.top_role = top_role
+    return member
+
+
 class DummyBot:
     def __init__(self):
         self.http = SimpleNamespace(ban=AsyncMock())
@@ -37,10 +52,35 @@ class TestModerationCog(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(context.send.called)
         self.assertTrue(channel.send.called)
 
+    async def test_purge_and_archive_limits(self):
+        cog = Moderation(DummyBot())
+        context = DummyContext(guild=make_guild())
+        for amount in (-1, 0, 101):
+            await cog.purge.callback(cog, context, amount=amount)
+        context.channel.purge.assert_not_awaited()
+        for limit in (-1, 0, 501):
+            await cog.archive.callback(cog, context, limit=limit)
+            self.assertNotIn("file", context.send.call_args.kwargs)
+
+    async def test_hackban_hierarchy(self):
+        members = [make_member(1, 5), make_member(2, 4), make_member(3, 6), make_member(1000, 1)]
+        for author_id, target_id, allowed in (
+            (1, 2, True), (1, 1, False), (1, 3, False), (1, 1000, False), (1000, 3, True),
+        ):
+            for cached in (True, False):
+                bot = DummyBot()
+                cog = Moderation(bot)
+                by_id = {member.id: member for member in members}
+                guild = make_guild(members if cached else ())
+                guild.fetch_member = AsyncMock(side_effect=by_id.get)
+                context = DummyContext(guild=guild, author=by_id[author_id])
+                await cog.hackban.callback(cog, context, user_id=str(target_id))
+                self.assertEqual(bot.http.ban.await_count, int(allowed), (author_id, target_id))
+
     async def test_hackban_success(self):
         bot = DummyBot()
         cog = Moderation(bot)
-        context = DummyContext(guild=DummyGuild(), author=DummyMember())
+        context = DummyContext(guild=make_guild(), author=DummyMember())
         await cog.hackban.callback(cog, context, user_id="123", reason="x")
         embed = context.send.call_args.kwargs["embed"]
         self.assertIn("banned", embed.description)
@@ -49,7 +89,7 @@ class TestModerationCog(unittest.IsolatedAsyncioTestCase):
         bot = DummyBot()
         bot.http.ban = AsyncMock(side_effect=Exception("fail"))
         cog = Moderation(bot)
-        context = DummyContext(guild=DummyGuild(), author=DummyMember())
+        context = DummyContext(guild=make_guild(), author=DummyMember())
         await cog.hackban.callback(cog, context, user_id="123")
         embed = context.send.call_args.kwargs["embed"]
         self.assertIn("error", embed.description.lower())
@@ -63,9 +103,9 @@ class TestModerationCog(unittest.IsolatedAsyncioTestCase):
         context = DummyContext(channel=channel, guild=guild, author=author)
         msg = DummyMessage(author, content="hello", attachments=[DummyAttachment()], channel=channel)
         channel.set_history([msg])
-        with unittest.mock.patch("cogs.moderation.discord.File", return_value=MagicMock()):
-            await cog.archive.callback(cog, context, limit=1)
-        self.assertTrue(context.send.called)
+        await cog.archive.callback(cog, context, limit=1)
+        content = context.send.call_args.kwargs["file"].fp.read().decode()
+        self.assertIn("hello", content)
         self.assertFalse(os.path.exists("999.log"))
 
     async def test_archive_without_attachments(self):
@@ -77,9 +117,9 @@ class TestModerationCog(unittest.IsolatedAsyncioTestCase):
         context = DummyContext(channel=channel, guild=guild, author=author)
         msg = DummyMessage(author, content="hello", attachments=[], channel=channel)
         channel.set_history([msg])
-        with unittest.mock.patch("cogs.moderation.discord.File", return_value=MagicMock()):
-            await cog.archive.callback(cog, context, limit=1)
-        self.assertTrue(context.send.called)
+        await cog.archive.callback(cog, context, limit=1)
+        content = context.send.call_args.kwargs["file"].fp.read().decode()
+        self.assertIn("hello", content)
         self.assertFalse(os.path.exists("1000.log"))
 
     async def test_setup(self):

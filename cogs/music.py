@@ -4,17 +4,31 @@ import os
 import random
 import re
 import sys
+from contextlib import suppress
+from urllib.parse import urlsplit
 
 import discord
 from discord.ext import commands, tasks
 
 url_rx = re.compile(r'https?://(?:www\.)?.+')
 
+# The only sites (including their subdomains) links may point to. Anything else could
+# be a server in the bot's own network, or a page that feeds yt-dlp malicious entries.
+ALLOWED_SITES = (
+    'youtube.com', 'youtu.be', 'soundcloud.com', 'bandcamp.com',
+    'mixcloud.com', 'vimeo.com', 'twitch.tv',
+)
+
+# yt-dlp can only follow these short links with its generic extractor, which opens any
+# URL and is therefore disabled for everything else.
+SHORT_LINK_HOST = 'on.soundcloud.com'
+
 # yt-dlp is run as a subprocess instead of being imported as a module. Every
 # extraction therefore picks up whatever version is currently installed, which
 # lets the self-update task below fix site breakage (usually YouTube) while the
 # bot keeps running - no cookies, no restart, no redeploy needed.
 YTDLP_COMMON_ARGS = [
+    '--ignore-config',
     '--quiet',
     '--no-warnings',
     '--no-check-certificates',
@@ -36,6 +50,16 @@ EXTRACTION_TIMEOUT = 30
 # to yt-dlp via --playlist-items so huge playlists aren't even listed fully.
 MAX_PLAYLIST_TRACKS = 50
 
+# How many tracks may wait in the queue of a server.
+MAX_QUEUE_TRACKS = 50
+
+# How many yt-dlp processes may run at once, across all servers. Others wait.
+MAX_YTDLP_PROCESSES = 2
+_ytdlp_slots = asyncio.Semaphore(MAX_YTDLP_PROCESSES)
+
+# Seconds a user has to wait between two commands that load tracks.
+PLAY_COOLDOWN = 2
+
 # After this many failed track resolutions in a row, give up on repeat/repeat-queue
 # instead of retrying the same broken track (or cycling a queue full of broken tracks)
 # forever.
@@ -49,6 +73,25 @@ FFMPEG_OPTIONS = '-vn'
 
 class ExtractionError(Exception):
     """Raised when yt-dlp fails to resolve a query."""
+
+
+def _allowed_host(url: str) -> str | None:
+    """Returns the host of a link to one of the ALLOWED_SITES, None for other links."""
+    # Characters that URL parsers disagree on, so the host checked here might not be
+    # the one that gets contacted.
+    if re.search(r'[\s\\\x00-\x1f]', url):
+        return None
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    host = (parts.hostname or '').lower()
+    if parts.scheme not in ('http', 'https') or '@' in parts.netloc or port is not None:
+        return None
+    if any(host == site or host.endswith(f'.{site}') for site in ALLOWED_SITES):
+        return host
+    return None
 
 
 def _pot_provider_args() -> list[str]:
@@ -74,17 +117,32 @@ def _last_error_line(stderr: bytes) -> str:
 
 
 async def _run_ytdlp(*args: str) -> dict | None:
-    process = await asyncio.create_subprocess_exec(
-        sys.executable, '-m', 'yt_dlp', *YTDLP_COMMON_ARGS, *_pot_provider_args(), *args,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    try:
-        stdout, stderr = await asyncio.wait_for(process.communicate(), EXTRACTION_TIMEOUT)
-    except asyncio.TimeoutError:
-        process.kill()
-        await process.wait()
-        raise ExtractionError(f'yt-dlp timed out after {EXTRACTION_TIMEOUT}s')
+    """
+    Runs yt-dlp and returns its JSON output.
+
+    :param args: The options, followed by the URL or search query as the last argument.
+    """
+    *options, target = args
+    if _allowed_host(target) != SHORT_LINK_HOST:
+        options += ['--use-extractors', 'default,-generic']
+    async with _ytdlp_slots:
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, '-m', 'yt_dlp', *YTDLP_COMMON_ARGS, *_pot_provider_args(), *options,
+            # Everything after "--" is never treated as an option. Without it, a target
+            # like "--config-locations=..." could make yt-dlp run arbitrary commands.
+            '--', target,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(process.communicate(), EXTRACTION_TIMEOUT)
+        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+            with suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            raise ExtractionError(f'yt-dlp timed out after {EXTRACTION_TIMEOUT}s')
 
     if process.returncode != 0:
         raise ExtractionError(_last_error_line(stderr))
@@ -165,6 +223,10 @@ def _track_from_entry(entry: dict, requester_id: int, search_query: str | None =
     else:
         query = raw_url
 
+    # Entries come from the linked page, so they are checked like user input.
+    if query and not _allowed_host(query):
+        query = webpage_url = None
+
     return Track(
         query=query,
         title=entry.get('title') or 'Unknown title',
@@ -183,12 +245,14 @@ def _tracks_from_info(info: dict | None, requester_id: int, search_query: str | 
     if entries is not None:
         entries = [entry for entry in entries if entry][:MAX_PLAYLIST_TRACKS]
         tracks = [_track_from_entry(entry, requester_id, search_query) for entry in entries]
+        tracks = [track for track in tracks if track.query]
         # Searches also come back as a "playlist", but their title ("some song") is
         # not a real playlist title.
         playlist_title = info.get('title') if search_query is None else None
         return tracks, playlist_title
 
-    return [_track_from_entry(info, requester_id, search_query)], None
+    track = _track_from_entry(info, requester_id, search_query)
+    return [track] if track.query else [], None
 
 
 async def ensure_voice(ctx: commands.Context):
@@ -293,12 +357,13 @@ class Music(commands.Cog, name="music"):
 
     async def _ytdlp_version(self) -> str:
         try:
-            process = await asyncio.create_subprocess_exec(
-                sys.executable, '-m', 'yt_dlp', '--version',
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            stdout, _ = await asyncio.wait_for(process.communicate(), 60)
+            async with _ytdlp_slots:
+                process = await asyncio.create_subprocess_exec(
+                    sys.executable, '-m', 'yt_dlp', '--version',
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                stdout, _ = await asyncio.wait_for(process.communicate(), 60)
             return stdout.decode().strip() or 'unknown'
         except (OSError, asyncio.TimeoutError):
             return 'unknown'
@@ -339,6 +404,8 @@ class Music(commands.Cog, name="music"):
         play command down with it.
         """
         if url_rx.match(query):
+            if not _allowed_host(query):
+                raise ExtractionError(f"Only links to {', '.join(ALLOWED_SITES)} are supported.")
             info = await _extract_flat(query)
             return _tracks_from_info(info, requester_id, None)
 
@@ -485,12 +552,17 @@ class Music(commands.Cog, name="music"):
         description="Searches and plays a song from a given query."
     )
     @commands.check(ensure_voice)
+    @commands.cooldown(1, PLAY_COOLDOWN, commands.BucketType.user)
     async def play(self, ctx, *, query: str):
         # Remove leading and trailing <>. <> may be used to suppress embedding links in Discord.
         query = query.strip('<>')
 
         state = self.get_state(ctx.guild.id)
         state.channel_id = ctx.channel.id
+
+        queue_full = f'⚠ | The queue is full (maximum {MAX_QUEUE_TRACKS} tracks).'
+        if len(state.queue) >= MAX_QUEUE_TRACKS:
+            return await ctx.send(queue_full)
 
         try:
             tracks, playlist_title = await self.resolve_tracks(query, ctx.author.id)
@@ -500,6 +572,11 @@ class Music(commands.Cog, name="music"):
         if not tracks:
             return await ctx.send("I couldn't find any tracks for that query.")
 
+        # Checked again, others may have added tracks in the meantime.
+        found = len(tracks)
+        tracks = tracks[:max(0, MAX_QUEUE_TRACKS - len(state.queue))]
+        if not tracks:
+            return await ctx.send(queue_full)
         state.queue.extend(tracks)
 
         embed = discord.Embed(color=discord.Color.blurple())
@@ -510,6 +587,8 @@ class Music(commands.Cog, name="music"):
             track = tracks[0]
             embed.title = 'Track Enqueued'
             embed.description = f'[{track.title}]({track.webpage_url})'
+        if len(tracks) < found:
+            embed.set_footer(text=f'{found - len(tracks)} tracks left out, the queue is full.')
 
         await ctx.send(embed=embed)
 
@@ -709,6 +788,7 @@ class Music(commands.Cog, name="music"):
         description='Plays a horror themed playlist.'
     )
     @commands.check(ensure_voice)
+    @commands.cooldown(1, PLAY_COOLDOWN, commands.BucketType.user)
     async def horror(self, ctx):
         state = self.get_state(ctx.guild.id)
         if state.queue:
@@ -725,6 +805,7 @@ class Music(commands.Cog, name="music"):
         description='Plays a fight themed playlist.'
     )
     @commands.check(ensure_voice)
+    @commands.cooldown(1, PLAY_COOLDOWN, commands.BucketType.user)
     async def fight(self, ctx):
         state = self.get_state(ctx.guild.id)
         if state.queue:
@@ -738,6 +819,7 @@ class Music(commands.Cog, name="music"):
         description='Plays a travel themed playlist.'
     )
     @commands.check(ensure_voice)
+    @commands.cooldown(1, PLAY_COOLDOWN, commands.BucketType.user)
     async def travel(self, ctx):
         state = self.get_state(ctx.guild.id)
         if state.queue:
@@ -751,6 +833,7 @@ class Music(commands.Cog, name="music"):
         description='Plays a tavern themed playlist.'
     )
     @commands.check(ensure_voice)
+    @commands.cooldown(1, PLAY_COOLDOWN, commands.BucketType.user)
     async def tavern(self, ctx):
         state = self.get_state(ctx.guild.id)
         if state.queue:

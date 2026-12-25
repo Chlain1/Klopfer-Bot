@@ -197,7 +197,8 @@ class Owner(commands.Cog, name="owner"):
         :param context: The hybrid command context.
         :param message: The message that should be repeated by the bot.
         """
-        await context.send(message)
+        # Only the owner can use this, so pings are intended
+        await context.send(message, allowed_mentions=discord.AllowedMentions.all())
 
     @commands.hybrid_command(
         name="embed",

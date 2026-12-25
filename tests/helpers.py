@@ -135,6 +135,7 @@ class DummyContext:
         self.voice_client = None
         self.send = AsyncMock()
         self.invoke = AsyncMock()
+        self.defer = AsyncMock()
 
 
 def async_return(value=None):
