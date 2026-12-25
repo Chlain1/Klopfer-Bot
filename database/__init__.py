@@ -296,5 +296,14 @@ class DatabaseManager:
             (year, guild_id, user_id),
         )
 
+    # Experience
+    async def get_experience(
+        self, guild_id: int, user_id: int
+    ) -> list[int]:
+        rows = await self._fetch(
+            "SELECT experience FROM experience WHERE guild_id=? AND user_id=?", (guild_id, user_id),
+        )
+        return [row["experience"] for row in rows]
+
 
 __all__ = ["DatabaseManager"]
