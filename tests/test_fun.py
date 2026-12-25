@@ -1,7 +1,10 @@
+import io
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
+
+from PIL import Image
 
 from cogs.fun import Choice, Fun, RockPaperScissors, RockPaperScissorsView
 from tests.helpers import DummyContext, DummyInteraction, DummyUser
@@ -136,6 +139,30 @@ class TestFunCog(unittest.IsolatedAsyncioTestCase):
     async def test_rps_view(self):
         view = RockPaperScissorsView()
         self.assertEqual(len(view.children), 1)
+
+    async def test_jiggle(self):
+        avatar = io.BytesIO()
+        Image.new("RGB", (64, 64), "red").save(avatar, format="PNG")
+        bot, user = MagicMock(), MagicMock()
+        for target in (bot.user, user):
+            target.display_avatar.replace.return_value.read = AsyncMock(
+                return_value=avatar.getvalue()
+            )
+        cog = Fun(bot)
+        context = DummyContext()
+        context.defer = AsyncMock()
+
+        await cog.jiggle.callback(cog, context, user)
+        user.display_avatar.replace.assert_called_once()
+        bot.user.display_avatar.replace.assert_not_called()
+
+        await cog.jiggle.callback(cog, context)
+        user.display_avatar.replace.assert_called_once()
+        bot.user.display_avatar.replace.assert_called_once()
+
+        gif = Image.open(context.send.call_args.kwargs["file"].fp)
+        self.assertEqual(gif.format, "GIF")
+        self.assertGreater(gif.n_frames, 10)
 
     async def test_setup(self):
         bot = MagicMock()

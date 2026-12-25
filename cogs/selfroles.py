@@ -1,38 +1,11 @@
-import json
 import discord
 from discord.ext import commands
 from discord.ext.commands import Context
-
-ROLES_TO_SELECT = "self_roles.json"
 
 
 class Selfroles(commands.Cog, name="selfroles"):
     def __init__(self, bot):
         self.bot = bot
-        try:
-            with open(ROLES_TO_SELECT, "r") as file:
-                data = json.load(file)
-        except (FileNotFoundError, json.JSONDecodeError):
-            data = {}
-        # Ensure consistent structure: { guild_id(str): [role_id(str), ...] }
-        self.roles: dict[str, list[str]] = {
-            str(g): [str(r) for r in rs] for g, rs in data.items()
-        }
-
-    def _ensure_guild(self, guild_id: int) -> None:
-        gid = str(guild_id)
-        if gid not in self.roles:
-            self.roles[gid] = []
-
-    async def update_roles(self, role_id: str, server_id: str):
-        self._ensure_guild(int(server_id))
-        if role_id not in self.roles[server_id]:
-            self.roles[server_id].append(role_id)
-        await self.save_roles()
-
-    async def save_roles(self):
-        with open(ROLES_TO_SELECT, "w") as file:
-            json.dump(self.roles, file, indent=2)
 
     @commands.hybrid_command(
         name="print_roles",
@@ -41,14 +14,13 @@ class Selfroles(commands.Cog, name="selfroles"):
     async def print_roles(self, context: Context):
         if not context.guild:
             return await context.send("Use this in a server.")
-        gid = str(context.guild.id)
-        role_ids = self.roles.get(gid, [])
+        role_ids = await self.bot.database.get_self_roles(context.guild.id)
         if not role_ids:
             return await context.send("No self-assignable roles configured yet.")
 
         embed = discord.Embed(title="Roles:", colour=0xFF00DC)
         for role_id in role_ids:
-            role = context.guild.get_role(int(role_id))
+            role = context.guild.get_role(role_id)
             if role:
                 embed.add_field(
                     name=role.name,
@@ -69,7 +41,7 @@ class Selfroles(commands.Cog, name="selfroles"):
 
         # Optional: allow adding one role directly via argument
         if role is not None:
-            await self.update_roles(str(role.id), str(context.guild.id))
+            await self.bot.database.add_self_role(context.guild.id, role.id)
             return await context.send(f"Added {role.mention} as self-assignable.")
 
         embed = discord.Embed(
@@ -92,10 +64,9 @@ class Selfroles(commands.Cog, name="selfroles"):
     async def get_role(self, context: Context):
         if not context.guild:
             return await context.send("Use this in a server.")
-        
-        gid = str(context.guild.id)
-        role_ids = self.roles.get(gid, [])
-        
+
+        role_ids = await self.bot.database.get_self_roles(context.guild.id)
+
         if not role_ids:
             return await context.send("No self-assignable roles configured yet.")
         
@@ -104,7 +75,7 @@ class Selfroles(commands.Cog, name="selfroles"):
             description="Choose which roles you want to assign/remove from yourself",
             colour=0xFF00DC,
         )
-        view = RoleView(context, self, mode="user")
+        view = RoleView(context, self, mode="user", role_ids=role_ids)
         
         if not view.select.options:
             return await context.send("No valid self-assignable roles found.")
@@ -113,12 +84,12 @@ class Selfroles(commands.Cog, name="selfroles"):
 
 
 class RoleView(discord.ui.View):
-    def __init__(self, ctx: Context, cog: Selfroles, mode: str = "admin"):
+    def __init__(self, ctx: Context, cog: Selfroles, mode: str = "admin", role_ids: list[int] | None = None):
         super().__init__(timeout=300)
         self.ctx = ctx
         self.cog = cog
         self.mode = mode
-        self.select = RoleSelect(ctx, cog, mode)
+        self.select = RoleSelect(ctx, cog, mode, role_ids)
         self.add_item(self.select)
 
     async def on_timeout(self):
@@ -127,7 +98,7 @@ class RoleView(discord.ui.View):
 
 
 class RoleSelect(discord.ui.Select):
-    def __init__(self, ctx: Context, cog: Selfroles, mode: str = "admin"):
+    def __init__(self, ctx: Context, cog: Selfroles, mode: str = "admin", role_ids: list[int] | None = None):
         self.ctx = ctx
         self.cog = cog
         self.mode = mode
@@ -148,12 +119,10 @@ class RoleSelect(discord.ui.Select):
             ]
             placeholder = "Choose role(s) for Self Roles"
         else:
-            # User mode: show only self-assignable roles from config
-            gid = str(guild.id)
-            role_ids = cog.roles.get(gid, [])
+            # User mode: show only self-assignable roles from the database
             options = []
-            for role_id in role_ids:
-                role = guild.get_role(int(role_id))
+            for role_id in role_ids or []:
+                role = guild.get_role(role_id)
                 if role:
                     options.append(
                         discord.SelectOption(
@@ -174,21 +143,13 @@ class RoleSelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction):
         if self.mode == "admin":
-            # Admin mode: add roles to config
+            # Admin mode: add roles to the database
             if interaction.user.id != self.ctx.author.id:
                 return await interaction.response.send_message("Not your menu.", ephemeral=True)
 
-            gid = str(interaction.guild.id)
-            self.cog._ensure_guild(interaction.guild.id)
-
-            existing = set(self.cog.roles.get(gid, []))
-            selected = set(self.values)
-            updated = list(existing | selected)
-            self.cog.roles[gid] = updated
-            await self.cog.save_roles()
-
             names = []
-            for rid in selected:
+            for rid in self.values:
+                await self.cog.bot.database.add_self_role(interaction.guild.id, int(rid))
                 r = interaction.guild.get_role(int(rid))
                 if r:
                     names.append(r.name)

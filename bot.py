@@ -16,13 +16,13 @@ import sys
 import asyncio
 from datetime import datetime, time, timedelta
 
-import aiosqlite
 import discord
 from discord.ext import commands, tasks
 from discord.ext.commands import Context, bot
 from dotenv import load_dotenv
 
 from database import DatabaseManager
+from guild_settings import MEMBER_MENTIONS, render_message
 
 
 LOCAL_TIMEZONE = datetime.now().astimezone().tzinfo
@@ -37,6 +37,11 @@ PERIODIC_MESSAGE_TIMES = [
 
 # Load environment variables from .env file
 load_dotenv()
+
+DATABASE_PATH = os.getenv(
+    "DATABASE_PATH",
+    f"{os.path.realpath(os.path.dirname(__file__))}/database/database.db",
+)
 
 if not os.path.isfile(f"{os.path.realpath(os.path.dirname(__file__))}/config.json"):
     sys.exit("'config.json' not found! Please add it and try again.")
@@ -162,17 +167,22 @@ class DiscordBot(commands.Bot):
         self.database = None
 
     async def init_db(self) -> None:
+        """
+        Opens the database. The cogs rely on it, so this has to run before they load.
+        """
         try:
-            async with aiosqlite.connect(
-                f"{os.path.realpath(os.path.dirname(__file__))}/database/database.db"
-            ) as db:
-                with open(
-                    f"{os.path.realpath(os.path.dirname(__file__))}/database/schema.sql"
-                ) as file:
-                    await db.executescript(file.read())
-                await db.commit()
+            self.database = await DatabaseManager.open(DATABASE_PATH)
         except Exception as e:
-            self.logger.warning(f"Database initialization failed: {e}. Running without database persistence.")
+            self.logger.error(
+                f"Could not open the database {DATABASE_PATH}: {type(e).__name__}: {e}. "
+                "Using a temporary one, ALL CHANGES ARE LOST ON RESTART."
+            )
+            self.database = await DatabaseManager.open(":memory:")
+
+    async def close(self) -> None:
+        await super().close()
+        if self.database is not None:
+            await self.database.close()
 
     async def load_cogs(self) -> None:
         """
@@ -219,14 +229,6 @@ class DiscordBot(commands.Bot):
         await self.init_db()
         await self.load_cogs()
         self.status_task.start()
-        try:
-            self.database = DatabaseManager(
-                connection=await aiosqlite.connect(
-                    f"{os.path.realpath(os.path.dirname(__file__))}/database/database.db"
-                )
-            )
-        except Exception as e:
-            self.logger.warning(f"Database connection failed: {e}. Moderation features disabled.")
         await self.did_you_klopf()
         self.check_time.start()
 
@@ -316,40 +318,49 @@ class DiscordBot(commands.Bot):
 
     @tasks.loop(time=PERIODIC_MESSAGE_TIMES)
     async def send_periodic_message(self):
-        embed = discord.Embed(
-            description='Naaaaaa? Habt ihr geklopft?'
-        )
-        channel = self.get_channel(778976736296566814)
-        if channel:
-            await channel.send(embed=embed)
+        channels = await self.database.get_id_setting_by_guild("klopf_channel")
+        for guild_id, channel_id in channels.items():
+            channel = self.get_channel(channel_id)
+            if channel is None:
+                self.logger.warning(
+                    f"Klopf channel {channel_id} of server {guild_id} not found"
+                )
+                continue
+            settings = await self.database.get_settings(guild_id)
+            embed = discord.Embed(description=render_message(settings, "klopf_message"))
+            try:
+                await channel.send(embed=embed)
+            except discord.HTTPException as e:
+                self.logger.warning(
+                    f"Could not send the klopf reminder to channel {channel_id}: {e}"
+                )
 
     async def did_you_klopf(self):
         self.send_periodic_message.start()
 
     @tasks.loop(time=CHECK_TIMES)
     async def check_time(self):
-        guild_id = 746337211074478190
-        role_id = 1225212871462355034
-        guild = self.get_guild(guild_id)
-        print("its hour == minute+1 baby")
-        if guild is None:
-            print(f"Guild with id {guild_id} not found")
-            return
+        """
+        Takes the "klopfed correctly" role away again in every server that uses it.
+        """
+        roles = await self.database.get_id_setting_by_guild("klopf_done_role")
+        for guild_id, role_id in roles.items():
+            guild = self.get_guild(guild_id)
+            role = guild.get_role(role_id) if guild else None
+            if role is None:
+                self.logger.warning(
+                    f"Klopf done role {role_id} of server {guild_id} not found"
+                )
+                continue
 
-        role = guild.get_role(role_id)
-        if role is None:
-            print(f"Role with id {role_id} not found")
-            return
-
-        for member in guild.members:
-            if role in member.roles:
-                try:
-                    await member.remove_roles(role)
-                    print(f"Role {role.name} has been removed from {member.name}")
-                except discord.HTTPException:
-                    print(f"Failed to remove role {role.name} from {member.name}")
-
-
+            for member in guild.members:
+                if role in member.roles:
+                    try:
+                        await member.remove_roles(role)
+                    except discord.HTTPException as e:
+                        self.logger.warning(
+                            f"Failed to remove role {role.name} from {member.name}: {e}"
+                        )
 
 
 # Run the client with your Discord bot token
@@ -368,29 +379,47 @@ async def on_message(message):
 
     await bot.process_commands(message)
 
+async def send_member_message(guild, settings, key, member_text):
+    """Sends the join or leave message to the welcome channel of a server."""
+    channel = guild.system_channel
+    if "welcome_channel" in settings:
+        channel = guild.get_channel(int(settings["welcome_channel"])) or channel
+    if channel is None:
+        bot.logger.warning(f"No welcome or system channel found for {guild.name}")
+        return
+    try:
+        await channel.send(
+            render_message(settings, key, member_text),
+            allowed_mentions=MEMBER_MENTIONS,
+        )
+    except discord.HTTPException as e:
+        bot.logger.warning(f"Could not send the {key} in {guild.name}: {e}")
+
 @bot.event
 async def on_member_join(member):
     guild = member.guild
     bot.logger.info(f'{member} has joined the server {guild.name}')
-    arrival_channel = guild.system_channel
-    if arrival_channel:
-        await arrival_channel.send(f'{member.mention} ist jetzt ein Ährenmann:in!')
-    else:
-        bot.logger.warning('No system channel found for' + guild.name)
-    if guild.id == 746337211074478190:
-        Mensch_role = discord.utils.get(guild.roles, id=746355774409670657)
-        await member.add_roles(Mensch_role)
-        bot.logger.info(f"{member} has been given the role {Mensch_role}")
+    settings = await bot.database.get_settings(guild.id)
+    await send_member_message(guild, settings, "welcome_message", member.mention)
+
+    if "join_role" not in settings:
+        return
+    role = guild.get_role(int(settings["join_role"]))
+    if role is None:
+        bot.logger.warning(f"The join role of {guild.name} doesn't exist anymore")
+        return
+    try:
+        await member.add_roles(role)
+        bot.logger.info(f"{member} has been given the role {role}")
+    except discord.HTTPException as e:
+        bot.logger.warning(f"Could not give {member} the role {role}: {e}")
 
 @bot.event
 async def on_member_remove(member):
     guild = member.guild
     bot.logger.info(f'{member.name} has left the server {guild.name}')
-    arrival_channel = guild.system_channel
-    if arrival_channel:
-        await arrival_channel.send(f'{member.name} hat einfach keine Ähre!')
-    else:
-        bot.logger.warning('No system channel found for ' + guild.name)
+    settings = await bot.database.get_settings(guild.id)
+    await send_member_message(guild, settings, "leave_message", member.name)
 
 if __name__ == "__main__":
     bot.run(os.getenv("TOKEN"))

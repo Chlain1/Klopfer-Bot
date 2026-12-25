@@ -1,36 +1,85 @@
-import json
 import asyncio
+import re
 from datetime import datetime
+from urllib.parse import quote, unquote
 
+import aiohttp
 import discord
 from discord.ext import commands, tasks
 from discord.ext.commands import Context
 import feedparser
 
-YOUTUBE_SUBSCRIPTIONS_FILE = "youtube_subscriptions.json"
+from cogs.music import _run_ytdlp
+
+FEED_URL = "https://www.youtube.com/feeds/videos.xml?channel_id={}"
+FEED_TIMEOUT = aiohttp.ClientTimeout(total=20)
+
+# After a long downtime, only announce this many of the missed videos per channel
+MAX_ANNOUNCED_VIDEOS = 5
+
+youtube_url_rx = re.compile(r"^(?:https?://)?(?:www\.|m\.)?youtube\.com/(?:channel/)?")
+channel_id_rx = re.compile(r"UC[\w-]{22}", re.ASCII)
+handle_rx = re.compile(r"@[^\s/?#&]+")
+
+
+def parse_youtube_channel(value: str) -> str | None:
+    """
+    Extracts the channel ID or @handle out of what a user entered.
+
+    :param value: A channel ID, a @handle or the URL of a channel.
+    :return: The channel ID or @handle, None if it's neither.
+    """
+    name = re.split(r"[/?#]", youtube_url_rx.sub("", unquote(value.strip())))[0]
+    if channel_id_rx.fullmatch(name) or handle_rx.fullmatch(name):
+        return name
+    return None
+
+
+async def resolve_channel_id(youtube_channel: str) -> str:
+    """Returns the channel ID of a @handle. Channel IDs are returned unchanged."""
+    if not youtube_channel.startswith("@"):
+        return youtube_channel
+    info = await _run_ytdlp(
+        "-J",
+        "--flat-playlist",
+        "--playlist-items",
+        "1",
+        f"https://www.youtube.com/{quote(youtube_channel, safe='@')}",
+    )
+    channel_id = (info or {}).get("channel_id")
+    if not channel_id:
+        raise ValueError(f"No channel ID found for {youtube_channel}")
+    return channel_id
+
+
+async def fetch_videos(youtube_id: str) -> list:
+    """Returns the latest videos of a channel, oldest first."""
+    async with aiohttp.ClientSession(timeout=FEED_TIMEOUT) as session:
+        async with session.get(FEED_URL.format(youtube_id)) as response:
+            response.raise_for_status()
+            content = await response.read()
+    feed = await asyncio.to_thread(feedparser.parse, content)
+    # The timestamps are ISO 8601 in UTC, so they sort correctly as text
+    return sorted(feed.entries, key=lambda video: video.published)
+
+
+def role_ping(guild: discord.Guild, role_id: int) -> str:
+    """Returns the text that pings a role, nothing if the role was deleted."""
+    if role_id == guild.id:
+        return "@everyone"
+    role = guild.get_role(role_id)
+    return role.mention if role else ""
 
 
 class YouTube(commands.Cog, name="youtube"):
     def __init__(self, bot) -> None:
         self.bot = bot
-        self.subscriptions = self.load_subscriptions()
+
+    async def cog_load(self) -> None:
         self.check_youtube_updates.start()
 
-    def cog_unload(self):
+    async def cog_unload(self) -> None:
         self.check_youtube_updates.cancel()
-
-    def load_subscriptions(self) -> dict:
-        """Load YouTube subscriptions from JSON file."""
-        try:
-            with open(YOUTUBE_SUBSCRIPTIONS_FILE, "r") as f:
-                return json.load(f)
-        except (FileNotFoundError, json.JSONDecodeError):
-            return {}
-
-    def save_subscriptions(self) -> None:
-        """Save YouTube subscriptions to JSON file."""
-        with open(YOUTUBE_SUBSCRIPTIONS_FILE, "w") as f:
-            json.dump(self.subscriptions, f, indent=2)
 
     @commands.hybrid_command(
         name="youtube_subscribe",
@@ -64,9 +113,10 @@ class YouTube(commands.Cog, name="youtube"):
 
         :param context: The hybrid command context.
         """
-        guild_id = str(context.guild.id)
-
-        if guild_id not in self.subscriptions or not self.subscriptions[guild_id]:
+        subscriptions = await self.bot.database.get_youtube_subscriptions(
+            context.guild.id
+        )
+        if not subscriptions:
             embed = discord.Embed(
                 description="No YouTube subscriptions found for this server.",
                 color=0xE02B2B,
@@ -78,7 +128,7 @@ class YouTube(commands.Cog, name="youtube"):
             description="Select a channel to unsubscribe from:",
             color=0xFF0000,
         )
-        view = YouTubeUnsubscribeView(self, context.guild)
+        view = YouTubeUnsubscribeView(self, context.guild, subscriptions)
         await context.send(embed=embed, view=view)
 
     @commands.hybrid_command(
@@ -92,9 +142,10 @@ class YouTube(commands.Cog, name="youtube"):
 
         :param context: The hybrid command context.
         """
-        guild_id = str(context.guild.id)
-
-        if guild_id not in self.subscriptions or not self.subscriptions[guild_id]:
+        subscriptions = await self.bot.database.get_youtube_subscriptions(
+            context.guild.id
+        )
+        if not subscriptions:
             embed = discord.Embed(
                 description="No YouTube subscriptions found for this server.",
                 color=0xE02B2B,
@@ -107,11 +158,11 @@ class YouTube(commands.Cog, name="youtube"):
             color=0xFF0000,
         )
 
-        for sub in self.subscriptions[guild_id]:
-            channel = self.bot.get_channel(int(sub["channel_id"]))
-            role = context.guild.get_role(int(sub["role_id"]))
+        # Discord doesn't allow more than 25 fields
+        for sub in subscriptions[:25]:
+            channel = self.bot.get_channel(sub["channel_id"])
             channel_mention = channel.mention if channel else "Unknown Channel"
-            role_mention = role.mention if role else "@everyone"
+            role_mention = role_ping(context.guild, sub["role_id"]) or "Deleted role"
 
             embed.add_field(
                 name=f"📺 {sub['youtube_channel']}",
@@ -124,68 +175,68 @@ class YouTube(commands.Cog, name="youtube"):
     @tasks.loop(minutes=10)
     async def check_youtube_updates(self) -> None:
         """Check for new YouTube videos every 10 minutes."""
-        await self.bot.wait_until_ready()
-
-        for guild_id, subscriptions in self.subscriptions.items():
-            guild = self.bot.get_guild(int(guild_id))
+        for sub in await self.bot.database.get_all_youtube_subscriptions():
+            guild = self.bot.get_guild(sub["guild_id"])
             if not guild:
                 continue
+            try:
+                await self.check_subscription(guild, sub)
+            except Exception as e:
+                self.bot.logger.error(
+                    f"Error checking YouTube updates for {sub['youtube_channel']}: "
+                    f"{type(e).__name__}: {e}"
+                )
 
-            for sub in subscriptions:
-                try:
-                    # Get YouTube RSS feed
-                    youtube_id = sub["youtube_channel"]
-                    
-                    # Support both channel IDs and handles
-                    if youtube_id.startswith("@"):
-                        # For handles, we need to use a different approach
-                        # For now, skip handles (would need YouTube API)
-                        continue
-                    elif youtube_id.startswith("UC"):
-                        rss_url = f"https://www.youtube.com/feeds/videos.xml?channel_id={youtube_id}"
-                    else:
-                        # Assume it's a channel ID
-                        rss_url = f"https://www.youtube.com/feeds/videos.xml?channel_id={youtube_id}"
+    @check_youtube_updates.before_loop
+    async def before_check_youtube_updates(self) -> None:
+        await self.bot.wait_until_ready()
 
-                    # Parse RSS feed
-                    feed = await asyncio.to_thread(feedparser.parse, rss_url)
-                    
-                    if not feed.entries:
-                        continue
+    async def check_subscription(self, guild: discord.Guild, sub: dict) -> None:
+        """Announces the videos of one subscription that are new since the last check."""
+        youtube_id = sub["youtube_id"] or await resolve_channel_id(
+            sub["youtube_channel"]
+        )
+        videos = await fetch_videos(youtube_id)
+        newest = videos[-1].published if videos else ""
 
-                    latest_video = feed.entries[0]
-                    video_id = latest_video.yt_videoid
-                    video_url = latest_video.link
-                    video_title = latest_video.title
+        seen_until = sub["last_published"]
+        if seen_until is None:
+            # Imported from the old JSON file, which only knew the last video's ID.
+            # If that's gone too, start with the next video instead of old ones.
+            seen_until = next(
+                (v.published for v in videos if v.yt_videoid == sub["last_video_id"]),
+                newest,
+            )
+        new_videos = [video for video in videos if video.published > seen_until]
 
-                    # Check if this is a new video
-                    if sub["last_video_id"] != video_id:
-                        # Update last video ID
-                        sub["last_video_id"] = video_id
-                        self.save_subscriptions()
+        # Saved before sending, so that a failure can't ping people repeatedly.
+        # The newest video may have been deleted, never go back in time then.
+        await self.bot.database.update_youtube_subscription(
+            sub["guild_id"],
+            sub["youtube_channel"],
+            youtube_id,
+            max(seen_until, newest),
+        )
 
-                        # Send notification only if it's not the first check
-                        if sub.get("last_video_id") is not None or len(self.subscriptions[guild_id]) > 0:
-                            channel = self.bot.get_channel(int(sub["channel_id"]))
-                            if channel:
-                                role = guild.get_role(int(sub["role_id"]))
-                                role_mention = role.mention if role else "@everyone"
-
-                                embed = discord.Embed(
-                                    title="🎬 New YouTube Video!",
-                                    description=f"**{video_title}**\n\n{video_url}",
-                                    color=0xFF0000,
-                                    timestamp=datetime.now(),
-                                )
-                                embed.set_footer(text=f"Channel: {youtube_id}")
-
-                                await channel.send(content=role_mention, embed=embed)
-
-                except Exception as e:
-                    self.bot.logger.error(
-                        f"Error checking YouTube updates for {sub.get('youtube_channel', 'unknown')}: {e}"
-                    )
-                    continue
+        channel = guild.get_channel(sub["channel_id"])
+        if channel is None:
+            return
+        for video in new_videos[-MAX_ANNOUNCED_VIDEOS:]:
+            embed = discord.Embed(
+                title="🎬 New YouTube Video!",
+                description=f"**{video.title}**\n\n{video.link}",
+                color=0xFF0000,
+                timestamp=datetime.fromisoformat(video.published),
+            )
+            embed.set_image(
+                url=f"https://i.ytimg.com/vi/{video.yt_videoid}/hqdefault.jpg"
+            )
+            embed.set_footer(text=f"Channel: {video.get('author', youtube_id)}")
+            await channel.send(
+                content=role_ping(guild, sub["role_id"]) or None,
+                embed=embed,
+                allowed_mentions=discord.AllowedMentions(everyone=True, roles=True),
+            )
 
 
 class YouTubeSubscribeModal(discord.ui.Modal, title="Subscribe to YouTube Channel"):
@@ -195,8 +246,8 @@ class YouTubeSubscribeModal(discord.ui.Modal, title="Subscribe to YouTube Channe
         self.guild = guild
 
     youtube_channel = discord.ui.TextInput(
-        label="YouTube Channel ID",
-        placeholder="UC... or @username",
+        label="YouTube Channel",
+        placeholder="@username, UC... or the URL of the channel",
         required=True,
         max_length=100,
     )
@@ -216,9 +267,16 @@ class YouTubeSubscribeModal(discord.ui.Modal, title="Subscribe to YouTube Channe
     )
 
     async def on_submit(self, interaction: discord.Interaction):
-        youtube_channel_id = self.youtube_channel.value.strip()
+        youtube_channel = parse_youtube_channel(self.youtube_channel.value)
         discord_channel_id = self.discord_channel.value.strip()
         role_id_value = self.role_id.value.strip()
+
+        if youtube_channel is None:
+            embed = discord.Embed(
+                description="❌ That's not a YouTube channel ID, @username or channel URL!",
+                color=0xE02B2B,
+            )
+            return await interaction.response.send_message(embed=embed, ephemeral=True)
 
         # Validate Discord channel
         try:
@@ -246,7 +304,7 @@ class YouTubeSubscribeModal(discord.ui.Modal, title="Subscribe to YouTube Channe
                         color=0xE02B2B,
                     )
                     return await interaction.response.send_message(embed=embed, ephemeral=True)
-                role_id = str(role.id)
+                role_id = role.id
                 role_mention = role.mention
             except ValueError:
                 embed = discord.Embed(
@@ -255,49 +313,61 @@ class YouTubeSubscribeModal(discord.ui.Modal, title="Subscribe to YouTube Channe
                 )
                 return await interaction.response.send_message(embed=embed, ephemeral=True)
         else:
-            role_id = str(self.guild.default_role.id)
+            role_id = self.guild.id  # The ID of @everyone
             role_mention = "@everyone"
 
-        guild_id = str(self.guild.id)
-
-        # Initialize guild subscriptions if not exists
-        if guild_id not in self.cog.subscriptions:
-            self.cog.subscriptions[guild_id] = []
+        # Looking the channel up can take longer than the 3 seconds Discord allows
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            youtube_id = await resolve_channel_id(youtube_channel)
+            videos = await fetch_videos(youtube_id)
+        except Exception as e:
+            self.cog.bot.logger.warning(
+                f"Could not look up YouTube channel {youtube_channel}: "
+                f"{type(e).__name__}: {e}"
+            )
+            embed = discord.Embed(
+                description=f"❌ Could not find **{youtube_channel}** on YouTube. "
+                "Check the name, or try again later.",
+                color=0xE02B2B,
+            )
+            return await interaction.followup.send(embed=embed, ephemeral=True)
 
         # Check if subscription already exists
-        for sub in self.cog.subscriptions[guild_id]:
-            if sub["youtube_channel"] == youtube_channel_id:
+        database = self.cog.bot.database
+        for sub in await database.get_youtube_subscriptions(self.guild.id):
+            if youtube_id == sub["youtube_id"] or youtube_channel == sub["youtube_channel"]:
                 embed = discord.Embed(
-                    description=f"❌ Already subscribed to **{youtube_channel_id}**!",
+                    description=f"❌ Already subscribed to **{youtube_channel}**!",
                     color=0xE02B2B,
                 )
-                return await interaction.response.send_message(embed=embed, ephemeral=True)
+                return await interaction.followup.send(embed=embed, ephemeral=True)
 
-        # Add new subscription
-        subscription = {
-            "youtube_channel": youtube_channel_id,
-            "channel_id": discord_channel_id,
-            "role_id": role_id,
-            "last_video_id": None,
-        }
-        self.cog.subscriptions[guild_id].append(subscription)
-        self.cog.save_subscriptions()
+        await database.add_youtube_subscription(
+            self.guild.id,
+            youtube_channel,
+            youtube_id,
+            channel.id,
+            role_id,
+            # Only videos published from now on are announced
+            videos[-1].published if videos else "",
+        )
 
         embed = discord.Embed(
-            description=f"✅ Successfully subscribed to **{youtube_channel_id}**!\n"
+            description=f"✅ Successfully subscribed to **{youtube_channel}**!\n"
             f"📺 Notifications will be sent to {channel.mention}\n"
             f"🔔 Role to ping: {role_mention}",
             color=0x00FF00,
         )
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        await interaction.followup.send(embed=embed, ephemeral=True)
 
 
 class YouTubeUnsubscribeView(discord.ui.View):
-    def __init__(self, cog: 'YouTube', guild: discord.Guild):
+    def __init__(self, cog: 'YouTube', guild: discord.Guild, subscriptions: list[dict]):
         super().__init__(timeout=300)
         self.cog = cog
         self.guild = guild
-        self.select = YouTubeUnsubscribeSelect(cog, guild)
+        self.select = YouTubeUnsubscribeSelect(cog, guild, subscriptions)
         self.add_item(self.select)
 
     async def on_timeout(self):
@@ -306,18 +376,14 @@ class YouTubeUnsubscribeView(discord.ui.View):
 
 
 class YouTubeUnsubscribeSelect(discord.ui.Select):
-    def __init__(self, cog: 'YouTube', guild: discord.Guild):
+    def __init__(self, cog: 'YouTube', guild: discord.Guild, subscriptions: list[dict]):
         self.cog = cog
         self.guild = guild
-        guild_id = str(guild.id)
-
-        # Get all subscriptions for this guild
-        subscriptions = cog.subscriptions.get(guild_id, [])
 
         # Build options
         options = []
         for sub in subscriptions:
-            channel = guild.get_channel(int(sub["channel_id"]))
+            channel = guild.get_channel(sub["channel_id"])
             channel_name = channel.name if channel else "Unknown Channel"
             options.append(
                 discord.SelectOption(
@@ -337,25 +403,22 @@ class YouTubeUnsubscribeSelect(discord.ui.Select):
         )
 
     async def callback(self, interaction: discord.Interaction):
+        # The menu is visible to everyone in the channel
+        if not interaction.permissions.manage_guild:
+            return await interaction.response.send_message(
+                "You are not allowed to do that.", ephemeral=True
+            )
+
         youtube_channel_id = self.values[0]
-        guild_id = str(self.guild.id)
-
-        # Remove subscription
-        initial_count = len(self.cog.subscriptions[guild_id])
-        self.cog.subscriptions[guild_id] = [
-            sub
-            for sub in self.cog.subscriptions[guild_id]
-            if sub["youtube_channel"] != youtube_channel_id
-        ]
-
-        if len(self.cog.subscriptions[guild_id]) == initial_count:
+        if not await self.cog.bot.database.remove_youtube_subscription(
+            self.guild.id, youtube_channel_id
+        ):
             embed = discord.Embed(
                 description=f"❌ Subscription not found for **{youtube_channel_id}**.",
                 color=0xE02B2B,
             )
             return await interaction.response.send_message(embed=embed, ephemeral=True)
 
-        self.cog.save_subscriptions()
         embed = discord.Embed(
             description=f"✅ Successfully unsubscribed from **{youtube_channel_id}**!",
             color=0x00FF00,

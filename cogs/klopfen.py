@@ -1,46 +1,39 @@
-import json
-import os
-
 import discord
 from discord.ext import commands
 from discord.ext.commands import Context
 from datetime import datetime
 
 
-LEADERBOARD_FILE = os.getenv('LEADERBOARD_PATH', 'leaderboard/leaderboard.json')
+# Discord doesn't allow more fields in one embed
+MAX_EMBED_FIELDS = 25
 
 # Here we name the cog and create a new class for the cog.
 class Klopf(commands.Cog, name="klopf"):
     def __init__(self, bot) -> None:
         self.bot = bot
-        # Ensure leaderboard directory exists
-        os.makedirs(os.path.dirname(LEADERBOARD_FILE), exist_ok=True)
-        try:
-            with open(LEADERBOARD_FILE, 'r') as file:
-                self.leaderboard = json.load(file)
-        except (FileNotFoundError, json.JSONDecodeError):
-            self.leaderboard = {}
 
+    async def get_klopf_role(self, context: Context, key: str) -> discord.Role | None:
+        """
+        Returns the role configured for the server, or tells the user that it's missing
 
-    async def update_leaderboard(self, user_id, correct=True):
-        if user_id not in self.leaderboard:
-            self.leaderboard[user_id] = {'correct_times': 0, 'wrong_times': 0}
-
-        if correct:
-            self.leaderboard[user_id]['correct_times'] += 1
-        else:
-            self.leaderboard[user_id]['wrong_times'] += 1
-
-        await self.save_leaderboard()
-
-    async def save_leaderboard(self):
-        with open(LEADERBOARD_FILE, 'w') as file:
-            json.dump(self.leaderboard, file)
+        :param context: The application command context
+        :param key: The setting, either klopf_role or klopf_done_role
+        """
+        role_id = await self.bot.database.get_id_setting(context.guild.id, key)
+        role = context.guild.get_role(role_id) if role_id is not None else None
+        if role is None:
+            embed = discord.Embed(
+                description=f'Klopfen ist hier noch nicht eingerichtet. Ein Admin muss erst `/settings role {key}` setzen.',
+                color=0xE02B2B
+            )
+            await context.send(embed=embed)
+        return role
 
     @commands.hybrid_command(
         name="leaderboard",
         description="This prints the leaderboard of the Klopf"
     )
+    @commands.guild_only()
     async def leaderboard(self, context: Context) -> None:
         """
         This is the command that prints the leaderboard
@@ -52,13 +45,12 @@ class Klopf(commands.Cog, name="klopf"):
             colour=0xC0DC04
         )
 
-        #embed.add_field(name="Correct Times", value="**User ID**: *Times*", inline=False)
-        for user_id, stats in self.leaderboard.items():
-            user = context.guild.get_member(int(user_id))
-            if user:
+        for stats in await self.bot.database.get_leaderboard(context.guild.id):
+            user = context.guild.get_member(stats['user_id'])
+            if user and len(embed.fields) < MAX_EMBED_FIELDS:
                 embed.add_field(
                     name=user.name,
-                    value=f"Correct Times: {stats['correct_times']}, Wrong Times: {stats['wrong_times']}, Score: {stats['correct_times'] - 5 * stats['wrong_times']} ",
+                    value=f"Correct Times: {stats['correct_times']}, Wrong Times: {stats['wrong_times']}, Score: {stats['score']} ",
                     inline=False)
         await context.send(embed=embed)
 
@@ -68,6 +60,7 @@ class Klopf(commands.Cog, name="klopf"):
         name="klopf",
         description="This is the klopf",
     )
+    @commands.guild_only()
     async def klopf(self, context: Context) -> None:
         """
         This is the klopf command
@@ -77,34 +70,36 @@ class Klopf(commands.Cog, name="klopf"):
 
         '''a person is doing the klopf'''
 
-        if 778977339660697630 in [role.id for role in context.message.author.roles]:
+        klopf_role = await self.get_klopf_role(context, "klopf_role")
+        if klopf_role is None:
+            return
+        done_role = await self.get_klopf_role(context, "klopf_done_role")
+        if done_role is None:
+            return
+
+        member = context.author
+        if klopf_role in member.roles:
             currentTime = datetime.now()
             hour = currentTime.hour
             minute = currentTime.minute
             hourStr = str(hour).zfill(2)
             minuteStr = str(minute).zfill(2)
-            print("before if!")
-            if hour == minute and 1225212871462355034 not in [role.id for role in context.message.author.roles]:
-                print("if hour == minutes starts")
-                await self.update_leaderboard(str(context.author.id), correct=True)
+            if hour == minute and done_role not in member.roles:
+                await self.bot.database.add_klopf(context.guild.id, member.id, correct=True)
                 embed = discord.Embed(
                     description='Gut gemacht! Du hast um ' + hourStr + ':' + minuteStr + ' richtig geklopft',
                     colour=0x00FF00
                 )
-                member = context.message.author
-                role = context.guild.get_role(1225212871462355034)
-                await member.add_roles(role)
+                await member.add_roles(done_role)
                 await context.send(embed=embed)
 
             else:
-                print("else hour == minutes starts")
-                await self.update_leaderboard(str(context.author.id), correct=False)
+                await self.bot.database.add_klopf(context.guild.id, member.id, correct=False)
                 embed = discord.Embed(
                     description='Duu H***, was ist an ' + hourStr + ':' + minuteStr + ' richtig? Du hast obviously falsch geklopft! Aber ich will mal nicht so sein, du weist ja, keep yourself safe!',
                     color=0xFF0000
                 )
                 await context.send(embed=embed)
-                print("else hour == minutes ends")
         else:
             embed = discord.Embed(
                 description='Du nimmst noch nicht teil, nimm teil mit kjoin um Klopfen zu können.'
@@ -115,6 +110,7 @@ class Klopf(commands.Cog, name="klopf"):
         name="kjoin",
         description="With this command you join the klopf",
     )
+    @commands.guild_only()
     async def kjoin(self, context: Context) -> None:
         """
         This is a command with which the users can join the klopf
@@ -122,14 +118,17 @@ class Klopf(commands.Cog, name="klopf"):
         :param context: The application command context.
         """
 
-        if 778977339660697630 in [role.id for role in context.message.author.roles]:
+        role = await self.get_klopf_role(context, "klopf_role")
+        if role is None:
+            return
+
+        member = context.author
+        if role in member.roles:
             embed = discord.Embed(
                 description='Du nimmst doch schon teil, wasn dein Problem.'
             )
             await context.send(embed=embed)
         else:
-            member = context.message.author
-            role = context.guild.get_role(778977339660697630)
             await member.add_roles(role)
             embed = discord.Embed(
                 description='Du nimmst nun Teil'
@@ -141,6 +140,7 @@ class Klopf(commands.Cog, name="klopf"):
         name="kleave",
         description="With this command you leave the klopf",
     )
+    @commands.guild_only()
     async def kleave(self, context: Context) -> None:
         """
         This is a command with which the users can join the klopf
@@ -148,10 +148,12 @@ class Klopf(commands.Cog, name="klopf"):
         :param context: The application command context.
         """
 
+        role = await self.get_klopf_role(context, "klopf_role")
+        if role is None:
+            return
 
-        if 778977339660697630 in [role.id for role in context.message.author.roles]:
-            member = context.message.author
-            role = context.guild.get_role(778977339660697630)
+        member = context.author
+        if role in member.roles:
             await member.remove_roles(role)
             embed = discord.Embed(
                 description='Du nimmst nun nicht mehr Teil'

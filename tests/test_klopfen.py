@@ -1,13 +1,12 @@
-import importlib
-import os
-import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-import discord
+from cogs import klopfen
+from tests.helpers import DummyContext, DummyGuild, DummyMember, DummyRole, open_database
 
-from tests.helpers import DummyContext, DummyGuild, DummyMember, DummyRole
+KLOPF_ROLE = 100
+DONE_ROLE = 200
 
 
 class FixedDatetime:
@@ -21,127 +20,111 @@ class FixedDatetime:
 
 class TestKlopfenCog(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.tmpdir = tempfile.TemporaryDirectory()
-        self.leaderboard_path = os.path.join(self.tmpdir.name, "leaderboard.json")
-        os.environ["LEADERBOARD_PATH"] = self.leaderboard_path
-        self.klopfen = importlib.import_module("cogs.klopfen")
-        importlib.reload(self.klopfen)
-
-    async def asyncTearDown(self):
-        self.tmpdir.cleanup()
-
-    async def test_update_leaderboard_and_save(self):
-        cog = self.klopfen.Klopf(bot=None)
-        await cog.update_leaderboard("1", correct=True)
-        await cog.update_leaderboard("1", correct=False)
-        self.assertEqual(cog.leaderboard["1"]["correct_times"], 1)
-        self.assertEqual(cog.leaderboard["1"]["wrong_times"], 1)
-        self.assertTrue(os.path.exists(self.leaderboard_path))
-
-    async def test_load_existing_leaderboard(self):
-        with open(self.leaderboard_path, "w") as file:
-            file.write('{"2": {"correct_times": 3, "wrong_times": 1}}')
-        cog = self.klopfen.Klopf(bot=None)
-        self.assertEqual(cog.leaderboard["2"]["correct_times"], 3)
+        self.database = await open_database()
+        self.addAsyncCleanup(self.database.close)
+        await self.database.set_setting(1, "klopf_role", str(KLOPF_ROLE))
+        await self.database.set_setting(1, "klopf_done_role", str(DONE_ROLE))
+        self.cog = klopfen.Klopf(SimpleNamespace(database=self.database))
+        self.roles = [DummyRole(role_id=KLOPF_ROLE), DummyRole(role_id=DONE_ROLE)]
 
     async def test_leaderboard_command(self):
-        role = DummyRole(role_id=778977339660697630)
-        member = DummyMember(user_id=1, roles=[role])
-        guild = DummyGuild(members=[member])
-        context = DummyContext(guild=guild, author=member)
-        cog = self.klopfen.Klopf(bot=None)
-        cog.leaderboard = {"1": {"correct_times": 2, "wrong_times": 1}}
-        await self.klopfen.Klopf.leaderboard.callback(cog, context)
+        members = [DummyMember(name=f"m{i}", user_id=i) for i in range(30)]
+        for member in members:
+            await self.database.add_klopf(1, member.id, correct=member.id != 0)
+        await self.database.add_klopf(1, 7, correct=True)
+        await self.database.add_klopf(1, 99, correct=True)  # Left the server
+        await self.database.add_klopf(2, 8, correct=True)  # Other server
+        context = DummyContext(guild=DummyGuild(members=members))
+        await self.cog.leaderboard.callback(self.cog, context)
         embed = context.send.call_args.kwargs["embed"]
         self.assertIn("Leaderboard", embed.title)
+        self.assertEqual(len(embed.fields), 25)
+        self.assertEqual(embed.fields[0].name, "m7")
+        self.assertIn("Score: 2", embed.fields[0].value)
 
-    async def test_leaderboard_command_missing_user(self):
-        guild = DummyGuild(members=[])
-        context = DummyContext(guild=guild, author=DummyMember())
-        cog = self.klopfen.Klopf(bot=None)
-        cog.leaderboard = {"99": {"correct_times": 1, "wrong_times": 0}}
-        await self.klopfen.Klopf.leaderboard.callback(cog, context)
+    async def test_not_configured(self):
+        member = DummyMember(roles=self.roles)
+        for guild in (DummyGuild(2, roles=self.roles), DummyGuild(1, roles=[])):
+            for command in (self.cog.klopf, self.cog.kjoin, self.cog.kleave):
+                context = DummyContext(guild=guild, author=member)
+                await command.callback(self.cog, context)
+                embed = context.send.call_args.kwargs["embed"]
+                self.assertIn("/settings role klopf_role", embed.description)
+
+    async def test_klopf_done_role_not_configured(self):
+        await self.database.set_setting(1, "klopf_done_role", None)
+        context = DummyContext(guild=DummyGuild(roles=self.roles))
+        await self.cog.klopf.callback(self.cog, context)
         embed = context.send.call_args.kwargs["embed"]
-        self.assertIn("Leaderboard", embed.title)
+        self.assertIn("/settings role klopf_done_role", embed.description)
+
+    async def test_klopf_twice_is_wrong(self):
+        member = DummyMember(user_id=1, roles=self.roles)
+        context = DummyContext(guild=DummyGuild(roles=self.roles), author=member)
+        with patch("cogs.klopfen.datetime", new=FixedDatetime(10, 10)):
+            await self.cog.klopf.callback(self.cog, context)
+        self.assertEqual((await self.database.get_leaderboard(1))[0]["score"], -5)
 
     async def test_klopf_correct_time(self):
-        role = DummyRole(role_id=778977339660697630)
-        gain_role = DummyRole(role_id=1225212871462355034)
-        member = DummyMember(user_id=1, roles=[role])
-        guild = DummyGuild(roles=[gain_role])
+        member = DummyMember(user_id=1, roles=self.roles[:1])
+        guild = DummyGuild(roles=self.roles)
         context = DummyContext(guild=guild, author=member)
-        context.message.author = member
         with patch("cogs.klopfen.datetime", new=FixedDatetime(10, 10)):
-            cog = self.klopfen.Klopf(bot=None)
-            await cog.klopf.callback(cog, context)
+            await self.cog.klopf.callback(self.cog, context)
         embed = context.send.call_args.kwargs["embed"]
         self.assertIn("richtig geklopft", embed.description)
+        member.add_roles.assert_awaited_once_with(self.roles[1])
+        self.assertEqual((await self.database.get_leaderboard(1))[0]["score"], 1)
 
     async def test_klopf_wrong_time(self):
-        role = DummyRole(role_id=778977339660697630)
-        member = DummyMember(user_id=1, roles=[role])
-        guild = DummyGuild(roles=[DummyRole(role_id=1225212871462355034)])
+        member = DummyMember(user_id=1, roles=self.roles[:1])
+        guild = DummyGuild(roles=self.roles)
         context = DummyContext(guild=guild, author=member)
-        context.message.author = member
         with patch("cogs.klopfen.datetime", new=FixedDatetime(10, 9)):
-            cog = self.klopfen.Klopf(bot=None)
-            await cog.klopf.callback(cog, context)
+            await self.cog.klopf.callback(self.cog, context)
         embed = context.send.call_args.kwargs["embed"]
         self.assertIn("falsch", embed.description)
 
     async def test_klopf_not_participating(self):
         member = DummyMember(user_id=1, roles=[])
-        guild = DummyGuild()
+        guild = DummyGuild(roles=self.roles)
         context = DummyContext(guild=guild, author=member)
-        context.message.author = member
-        cog = self.klopfen.Klopf(bot=None)
-        await cog.klopf.callback(cog, context)
+        await self.cog.klopf.callback(self.cog, context)
         embed = context.send.call_args.kwargs["embed"]
         self.assertIn("nicht teil", embed.description)
 
     async def test_kjoin_already_in(self):
-        role = DummyRole(role_id=778977339660697630)
-        member = DummyMember(user_id=1, roles=[role])
-        guild = DummyGuild(roles=[role])
+        member = DummyMember(user_id=1, roles=self.roles[:1])
+        guild = DummyGuild(roles=self.roles)
         context = DummyContext(guild=guild, author=member)
-        context.message.author = member
-        cog = self.klopfen.Klopf(bot=None)
-        await cog.kjoin.callback(cog, context)
+        await self.cog.kjoin.callback(self.cog, context)
         embed = context.send.call_args.kwargs["embed"]
         self.assertIn("schon teil", embed.description)
 
     async def test_kjoin_new(self):
-        role = DummyRole(role_id=778977339660697630)
         member = DummyMember(user_id=1, roles=[])
-        guild = DummyGuild(roles=[role])
+        guild = DummyGuild(roles=self.roles)
         context = DummyContext(guild=guild, author=member)
-        context.message.author = member
-        cog = self.klopfen.Klopf(bot=None)
-        await cog.kjoin.callback(cog, context)
+        await self.cog.kjoin.callback(self.cog, context)
         member.add_roles.assert_awaited()
 
     async def test_kleave(self):
-        role = DummyRole(role_id=778977339660697630)
-        member = DummyMember(user_id=1, roles=[role])
-        guild = DummyGuild(roles=[role])
+        member = DummyMember(user_id=1, roles=self.roles[:1])
+        guild = DummyGuild(roles=self.roles)
         context = DummyContext(guild=guild, author=member)
-        context.message.author = member
-        cog = self.klopfen.Klopf(bot=None)
-        await cog.kleave.callback(cog, context)
+        await self.cog.kleave.callback(self.cog, context)
         member.remove_roles.assert_awaited()
 
     async def test_kleave_not_in(self):
         member = DummyMember(user_id=1, roles=[])
-        guild = DummyGuild(roles=[DummyRole(role_id=778977339660697630)])
+        guild = DummyGuild(roles=self.roles)
         context = DummyContext(guild=guild, author=member)
-        context.message.author = member
-        cog = self.klopfen.Klopf(bot=None)
-        await cog.kleave.callback(cog, context)
+        await self.cog.kleave.callback(self.cog, context)
         embed = context.send.call_args.kwargs["embed"]
         self.assertIn("nicht teil", embed.description)
 
     async def test_setup(self):
         bot = AsyncMock()
         bot.add_cog = AsyncMock()
-        await self.klopfen.setup(bot)
+        await klopfen.setup(bot)
         bot.add_cog.assert_awaited()

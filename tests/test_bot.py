@@ -1,25 +1,17 @@
 import asyncio
 import logging
+import os
+import tempfile
 import unittest
 import runpy
-from inspect import Parameter
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import discord
 from discord.ext import commands
 
 import bot as bot_module
-from tests.helpers import DummyChannel, DummyContext, DummyGuild, DummyMember, DummyMessage, DummyRole, DummyUser
-
-
-class FixedDatetime:
-    def __init__(self, hour, minute):
-        self._hour = hour
-        self._minute = minute
-
-    def now(self):
-        return SimpleNamespace(hour=self._hour, minute=self._minute)
+from tests.helpers import DummyChannel, DummyContext, DummyGuild, DummyMember, DummyMessage, DummyRole, DummyUser, open_database
 
 
 class TestBot(unittest.IsolatedAsyncioTestCase):
@@ -29,21 +21,34 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
         output = formatter.format(record)
         self.assertIn("msg", output)
 
+    async def make_bot(self):
+        """Creates a bot with an empty in-memory database."""
+        bot = bot_module.DiscordBot()
+        bot.logger = MagicMock()
+        await self.use_database(bot)
+        return bot
+
+    async def use_database(self, bot):
+        bot.database = await open_database()
+        self.addAsyncCleanup(bot.database.close)
+
     async def test_init_db_success(self):
         bot = bot_module.DiscordBot()
-        conn = AsyncMock()
-        conn.__aenter__ = AsyncMock(return_value=conn)
-        conn.__aexit__ = AsyncMock(return_value=None)
-        with patch("bot.aiosqlite.connect", return_value=conn):
-            file_mock = MagicMock()
-            file_mock.__enter__.return_value.read.return_value = ""
-            with patch("builtins.open", return_value=file_mock):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "test.db")
+            with patch("bot.DATABASE_PATH", path):
                 await bot.init_db()
+            await bot.close()
+            self.assertTrue(os.path.exists(path))
 
-    async def test_init_db_failure(self):
+    async def test_init_db_failure_uses_temporary_database(self):
         bot = bot_module.DiscordBot()
-        with patch("bot.aiosqlite.connect", side_effect=Exception("fail")):
+        bot.logger = MagicMock()
+        with patch("bot.DATABASE_PATH", "/does/not/exist/test.db"):
             await bot.init_db()
+        bot.logger.error.assert_called_once()
+        self.assertEqual(await bot.database.get_settings(1), {})
+        await bot.close()
 
     async def test_load_cogs(self):
         bot = bot_module.DiscordBot()
@@ -64,30 +69,20 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
         await bot.before_status_task()
         bot.wait_until_ready.assert_awaited()
 
-    async def test_setup_hook_success(self):
+    async def test_setup_hook(self):
         bot = bot_module.DiscordBot()
         bot._connection.user = SimpleNamespace(name="bot")
         bot.logger = MagicMock()
-        bot.init_db = AsyncMock()
-        bot.load_cogs = AsyncMock()
+        calls = MagicMock()
+        bot.init_db = AsyncMock(side_effect=calls.init_db)
+        bot.load_cogs = AsyncMock(side_effect=calls.load_cogs)
         bot.status_task.start = MagicMock()
         bot.check_time.start = MagicMock()
         bot.did_you_klopf = AsyncMock()
-        with patch("bot.aiosqlite.connect", new=AsyncMock()):
-            await bot.setup_hook()
+        await bot.setup_hook()
         bot.status_task.start.assert_called_once()
-
-    async def test_setup_hook_db_failure(self):
-        bot = bot_module.DiscordBot()
-        bot._connection.user = SimpleNamespace(name="bot")
-        bot.logger = MagicMock()
-        bot.init_db = AsyncMock()
-        bot.load_cogs = AsyncMock()
-        bot.status_task.start = MagicMock()
-        bot.check_time.start = MagicMock()
-        bot.did_you_klopf = AsyncMock()
-        with patch("bot.aiosqlite.connect", side_effect=Exception("fail")):
-            await bot.setup_hook()
+        # The cogs need the database
+        self.assertEqual(calls.mock_calls, [call.init_db(), call.load_cogs()])
 
     async def test_on_message_ignores_bot(self):
         bot = bot_module.DiscordBot()
@@ -134,26 +129,21 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
             await bot.on_command_error(ctx, Exception("boom"))
 
     async def test_send_periodic_message(self):
-        bot = bot_module.DiscordBot()
-        channel = DummyChannel()
-        bot.get_channel = MagicMock(return_value=channel)
-
+        bot = await self.make_bot()
+        channels = {11: DummyChannel(11), 21: DummyChannel(21)}
+        bot.get_channel = channels.get
         await bot.send_periodic_message.coro(bot)
-        channel.send.assert_awaited()
+        channels[11].send.assert_not_awaited()
 
-    async def test_send_periodic_message_no_channel(self):
-        bot = bot_module.DiscordBot()
-        bot.get_channel = MagicMock(return_value=None)
-
+        await bot.database.set_setting(1, "klopf_channel", "11")
+        await bot.database.set_setting(2, "klopf_channel", "21")
+        await bot.database.set_setting(2, "klopf_message", "Klopf!")
+        await bot.database.set_setting(3, "klopf_channel", "31")  # Deleted channel
+        channels[11].send.side_effect = discord.HTTPException(MagicMock(), "no")
         await bot.send_periodic_message.coro(bot)
-
-    async def test_send_periodic_message_sends(self):
-        bot = bot_module.DiscordBot()
-        channel = DummyChannel()
-        bot.get_channel = MagicMock(return_value=channel)
-
-        await bot.send_periodic_message.coro(bot)
-        channel.send.assert_awaited_once()
+        channels[11].send.assert_awaited_once()
+        embed = channels[21].send.call_args.kwargs["embed"]
+        self.assertEqual(embed.description, "Klopf!")
 
     async def test_did_you_klopf(self):
         bot = bot_module.DiscordBot()
@@ -162,37 +152,27 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
         await bot.did_you_klopf()
         bot.send_periodic_message.start.assert_called_once()
 
-    async def test_check_time_branches(self):
-        bot = bot_module.DiscordBot()
+    async def test_check_time_removes_role_in_every_guild(self):
+        bot = await self.make_bot()
+        guilds = {}
+        for guild_id in (1, 2):
+            role = DummyRole(role_id=guild_id * 10, name="r")
+            members = [DummyMember(roles=[role]), DummyMember(roles=[])]
+            guilds[guild_id] = DummyGuild(guild_id, roles=[role], members=members)
+            await bot.database.set_setting(guild_id, "klopf_done_role", str(role.id))
+        guilds[3] = DummyGuild(3)
+        await bot.database.set_setting(3, "klopf_done_role", "30")  # Deleted role
+        await bot.database.set_setting(4, "klopf_done_role", "40")  # Left the guild
+        guilds[1].members[0].remove_roles.side_effect = discord.HTTPException(
+            MagicMock(), "no"
+        )
+        bot.get_guild = guilds.get
 
-        with patch("bot.datetime", new=FixedDatetime(1, 2)):
-            await bot.check_time.coro(bot)
-
-        with patch("bot.datetime", new=FixedDatetime(23, 59)):
-            bot.get_guild = MagicMock(return_value=None)
-            await bot.check_time.coro(bot)
-
-        role = DummyRole(role_id=1225212871462355034, name="r")
-        member = DummyMember(roles=[role])
-        member_without_role = DummyMember(roles=[])
-        guild = DummyGuild(guild_id=746337211074478190, roles=[role], members=[member, member_without_role])
-        bot.get_guild = MagicMock(return_value=guild)
-        with patch("bot.datetime", new=FixedDatetime(23, 59)):
-            await bot.check_time.coro(bot)
-
-        role_missing_guild = DummyGuild(guild_id=746337211074478190, roles=[], members=[member])
-        bot.get_guild = MagicMock(return_value=role_missing_guild)
-        with patch("bot.datetime", new=FixedDatetime(23, 59)):
-            await bot.check_time.coro(bot)
-
-        def raise_http(*args, **kwargs):
-            raise Exception("http")
-
-        member.remove_roles = AsyncMock(side_effect=raise_http)
-        bot.get_guild = MagicMock(return_value=guild)
-        with patch("bot.datetime", new=FixedDatetime(23, 59)):
-            with patch("bot.discord.HTTPException", Exception):
-                await bot.check_time.coro(bot)
+        await bot.check_time.coro(bot)
+        for guild_id in (1, 2):
+            with_role, without_role = guilds[guild_id].members
+            with_role.remove_roles.assert_awaited_once()
+            without_role.remove_roles.assert_not_awaited()
 
     async def test_event_on_message_crazy(self):
         module_bot = bot_module.bot
@@ -221,21 +201,50 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
         await bot_module.on_message(message)
         module_bot.process_commands.assert_awaited()
 
-    async def test_member_join_leave(self):
+    async def test_member_join_role_differs_per_guild(self):
         module_bot = bot_module.bot
-        channel = DummyChannel()
-        role = DummyRole(role_id=746355774409670657, name="role")
-        guild = DummyGuild(guild_id=746337211074478190, roles=[role], system_channel=channel, name="g")
-        member = DummyMember(user_id=1, roles=[], guild=guild)
+        await self.use_database(module_bot)
+        roles = [DummyRole(role_id=5), DummyRole(role_id=6)]
+        await module_bot.database.set_setting(1, "join_role", "5")
+        await module_bot.database.set_setting(2, "join_role", "6")
+        await module_bot.database.set_setting(4, "join_role", "7")  # Deleted role
+
+        for guild_id, expected in ((1, roles[0]), (2, roles[1]), (3, None), (4, None)):
+            guild = DummyGuild(guild_id, roles=roles, system_channel=DummyChannel())
+            member = DummyMember(guild=guild)
+            await bot_module.on_member_join(member)
+            if expected:
+                member.add_roles.assert_awaited_once_with(expected)
+            else:
+                member.add_roles.assert_not_awaited()
+
+        member.guild.id = 1
+        member.add_roles.side_effect = discord.HTTPException(MagicMock(), "no")
         await bot_module.on_member_join(member)
+
+    async def test_member_join_leave_messages(self):
+        module_bot = bot_module.bot
+        await self.use_database(module_bot)
+        system_channel, welcome_channel = DummyChannel(1), DummyChannel(2)
+        guild = DummyGuild(
+            1, system_channel=system_channel, channels=[welcome_channel]
+        )
+        member = DummyMember(name="Klaus", user_id=9, guild=guild)
+
+        await bot_module.on_member_join(member)
+        self.assertEqual(
+            system_channel.send.call_args.args[0], "<@9> ist jetzt ein Ährenmann:in!"
+        )
+
+        await module_bot.database.set_setting(1, "welcome_channel", "2")
+        await module_bot.database.set_setting(1, "leave_message", "Bye {member}")
+        await bot_module.on_member_remove(member)
+        self.assertEqual(welcome_channel.send.call_args.args[0], "Bye Klaus")
+
+        welcome_channel.send.side_effect = discord.HTTPException(MagicMock(), "no")
         await bot_module.on_member_remove(member)
 
-        other_guild = DummyGuild(guild_id=2, roles=[role], system_channel=channel, name="g2")
-        other_member = DummyMember(user_id=2, roles=[], guild=other_guild)
-        await bot_module.on_member_join(other_member)
-
-        guild.system_channel = None
-        await bot_module.on_member_join(member)
+        guild.channels, guild.system_channel = [], None
         await bot_module.on_member_remove(member)
 
     async def test_config_missing_exits(self):
