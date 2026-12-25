@@ -11,7 +11,7 @@ class Game(commands.Cog, name="game"):
         name="xp",
         description="Prints how much experience an user has."
     )
-    async def xp(self, context: Context) -> None:
+    async def xp(self, context: Context, user: discord.User | None = None) -> None:
         """
         This is the command that prints how much experience an user has.
         :param context: The application command context
@@ -21,7 +21,8 @@ class Game(commands.Cog, name="game"):
             title="Experience:",
             colour=0xC0DC04
         )
-        user = context.author
+        if user == None:
+            user = context.author
         experience = await self.bot.database.get_experience(context.guild.id, user.id)
         if len(experience) == 1:
             embed.description = f"{user.name}: {experience[0]}"
