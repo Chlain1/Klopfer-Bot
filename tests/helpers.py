@@ -1,6 +1,7 @@
-import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, patch
+
+from database import DatabaseManager
 
 
 class DummyAvatar:
@@ -145,3 +146,9 @@ def async_return(value=None):
 
 def make_permissions(connect=True, speak=True):
     return SimpleNamespace(connect=connect, speak=speak)
+
+
+async def open_database():
+    """Opens an empty in-memory database, ignoring JSON files in the working directory."""
+    with patch("database.import_legacy_json", new=AsyncMock()):
+        return await DatabaseManager.open(":memory:")

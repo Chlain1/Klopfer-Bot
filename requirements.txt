@@ -6,3 +6,5 @@ PyNaCl
 yt-dlp
 bgutil-ytdlp-pot-provider
 davey
+feedparser
+Pillow

@@ -22,6 +22,7 @@ COPY . .
 
 # Create a non-root user to run the bot
 RUN useradd -m -u 1000 botuser && \
+    mkdir -p /app/data && \
     chown -R botuser:botuser /app
 
 USER botuser

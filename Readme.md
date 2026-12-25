@@ -37,6 +37,36 @@ Here is an explanation of what everything is:
 | YOUR_BOT_PREFIX_HERE      | The prefix you want to use for normal commands |
 | YOUR_BOT_INVITE_LINK_HERE | The link to invite the bot                     |
 
+### Server settings
+
+Everything that differs between servers is changed with commands (requires the
+"Manage Server" permission, for roles also "Manage Roles"). Leave out the value to reset
+a setting.
+
+| Command                               | What it changes                                                                  |
+| ------------------------------------- | -------------------------------------------------------------------------------- |
+| `/settings show`                      | Shows all current settings                                                       |
+| `/settings role join_role`            | The role new members get                                                         |
+| `/settings role klopf_role`           | The role of everyone taking part in the klopf                                    |
+| `/settings role klopf_done_role`      | The role for having klopfed correctly                                            |
+| `/settings channel welcome_channel`   | Where join and leave messages go (default: the system channel)                   |
+| `/settings channel klopf_channel`     | Where klopf reminders go                                                         |
+| `/settings channel birthday_channel`  | Where birthdays are announced                                                    |
+| `/settings message ...`               | The welcome, leave, klopf and birthday messages, `{member}` inserts the member   |
+
+After updating the bot, run the `sync global` prefix command once to register new slash
+commands.
+
+### Database
+
+All data is stored in SQLite, by default in `database/database.db` (change it with the
+`DATABASE_PATH` environment variable). On startup the bot
+
+- applies all new files of [`database/migrations`](database/migrations). To change the
+  schema, add a file with the next number, never edit an existing one.
+- imports `leaderboard/leaderboard.json`, `self_roles.json` and
+  `youtube_subscriptions.json` of older versions once.
+
 ### `.env` file
 
 To set up the token you will have to either make use of the [`.env.example`](.env) file, either copy or rename it to `.env` and replace `YOUR_BOT_TOKEN_HERE` with your bot's token.

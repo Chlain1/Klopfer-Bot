@@ -6,13 +6,16 @@ services:
     restart: unless-stopped
     environment:
       - TOKEN=${TOKEN}
+      - DATABASE_PATH=/app/data/database.db
       # Points yt-dlp at the PO-token provider below, so YouTube works even from
       # server IPs that Google flags as bots - without any cookies or accounts.
       - POT_PROVIDER_URL=http://pot-provider:4416
     depends_on:
       - pot-provider
     volumes:
-      - bot-database:/app/database
+      # Not /app/database: that directory contains code, which the volume would hide.
+      - bot-database:/app/data
+      # Only needed to import the leaderboard.json of older versions once.
       - bot-leaderboard:/app/leaderboard
     networks:
       - klopfer-network

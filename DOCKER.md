@@ -77,8 +77,25 @@ wofür der SoundCloud-Fallback greift.
 
 ## Volumes
 
-- `bot-database`: Bot-Datenbank (persistent)
-- `bot-leaderboard`: Leaderboard-Daten (persistent)
+- `bot-database`: Bot-Datenbank mit allen Daten und Einstellungen (persistent)
+- `bot-leaderboard`: Altes `leaderboard.json`, wird nur noch einmalig importiert
+
+## Update von einer Version mit JSON-Dateien
+
+Beim ersten Start werden die alten JSON-Dateien automatisch in die Datenbank
+importiert (die Logs zeigen `Imported ... into the database`). Die Dateien selbst
+bleiben unverändert als Backup liegen. Die vorhandenen Volumes werden weiterverwendet.
+
+`self_roles.json` und `youtube_subscriptions.json` lagen bisher **nicht** in einem
+Volume und gehen beim Neuerstellen des Containers verloren. Falls sie existieren,
+kopiere sie vor dem Update aus dem laufenden Container ins Projektverzeichnis,
+damit sie beim Build mit ins Image kommen:
+
+```bash
+docker-compose cp bot:/app/self_roles.json .
+docker-compose cp bot:/app/youtube_subscriptions.json .
+docker-compose up -d --build
+```
 
 ## Troubleshooting
 
