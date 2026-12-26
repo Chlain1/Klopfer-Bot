@@ -196,6 +196,32 @@ class DatabaseManager:
         )
         return [row["role_id"] for row in rows]
 
+    # Reaction roles
+
+    async def add_reaction_roles(self, message_id: int, roles: dict[str, int]) -> None:
+        """
+        Stores which reaction of a message gives which role.
+
+        :param roles: {emoji: role ID}, see 0003_reaction_roles.sql for the emoji.
+        """
+        await self.connection.executemany(
+            "INSERT INTO reaction_roles(message_id, emoji, role_id) VALUES (?, ?, ?)",
+            [(message_id, emoji, role_id) for emoji, role_id in roles.items()],
+        )
+        await self.connection.commit()
+
+    async def get_reaction_role(self, message_id: int, emoji: str) -> int | None:
+        rows = await self._fetch(
+            "SELECT role_id FROM reaction_roles WHERE message_id=? AND emoji=?",
+            (message_id, emoji),
+        )
+        return rows[0]["role_id"] if rows else None
+
+    async def remove_reaction_roles(self, message_id: int) -> None:
+        await self._write(
+            "DELETE FROM reaction_roles WHERE message_id=?", (message_id,)
+        )
+
     # YouTube subscriptions
 
     async def add_youtube_subscription(
