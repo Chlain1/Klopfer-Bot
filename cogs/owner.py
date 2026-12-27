@@ -213,8 +213,33 @@ class Owner(commands.Cog, name="owner"):
         :param context: The hybrid command context.
         :param message: The message that should be repeated by the bot.
         """
+        if context.interaction is None:
+            embed = discord.Embed(
+                description="❌ This command only works as a slash command: `/embed`",
+                color=0xE02B2B,
+            )
+            return await context.send(embed=embed) 
+        # TODO: Modal einfügen
         embed = discord.Embed(description=message, color=0xBEBEFE)
         await context.send(embed=embed)
+
+class EmbedModal(discord.ui.Modal, title="Create an Embed"):
+    def __init__(self, cog: 'Owner', guild: discord.Guild):
+        super().__init__()
+        self.cog = cog
+        self.guild = guild
+
+    embed_title = discord.ui.TextInput(
+        label="Embed Title",
+        placeholder="Great Embed Title",
+        required=False,
+        max_length=100,
+    )
+
+    discord_channel = discord.ui.TextInput(
+        label="Discord Channel ID",
+        placeholder=""
+    )
 
 
 async def setup(bot) -> None:
