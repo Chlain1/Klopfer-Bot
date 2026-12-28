@@ -211,6 +211,116 @@ class General(commands.Cog, name="general"):
         embed.set_footer(text=f"The question was: {question}")
         await context.send(embed=embed)
 
+    @commands.hybrid_command(
+        name="embed",
+        description="The bot will say anything you want, but within embeds.",
+    )
+    async def embed(self, context: Context) -> None:
+        """
+        The bot will say anything you want, but using embeds.
+
+        :param context: The hybrid command context.
+        """
+        if context.interaction is None:
+            embed = discord.Embed(
+                description="❌ This command only works as a slash command: `/embed`",
+                color=0xE02B2B,
+            )
+            return await context.send(embed=embed)
+
+        modal = EmbedModal(self, context.guild)
+        await context.interaction.response.send_modal(modal)
+
+class EmbedModal(discord.ui.Modal, title="Create an Embed"):
+    def __init__(self, cog: 'Owner', guild: discord.Guild):
+        super().__init__()
+        self.cog = cog
+        self.guild = guild
+
+    embed_title = discord.ui.TextInput(
+        label="Embed Title",
+        placeholder="Great Embed Title",
+        required=False,
+        max_length=100,
+    )
+
+    discord_channel = discord.ui.TextInput(
+        label="Discord Channel ID",
+        placeholder="Channel ID where Embed will be send",
+        required=False,
+        max_length=20,
+    )
+
+    text = discord.ui.TextInput(
+        label="Text",
+        placeholder="Great Embed Text",
+        required=True,
+        max_length=2874,
+    )
+
+    color = discord.ui.TextInput(
+        label="Color",
+        placeholder="RGB Value of a Color, eg. E02B2B",
+        required=False,
+        max_length=6,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        channel_id = self.discord_channel.value.strip()
+        if channel_id:
+            try:
+                channel = self.guild.get_channel(int(channel_id))
+            except ValueError:
+                channel = None
+
+            if not isinstance(channel, discord.TextChannel):
+                error = discord.Embed(
+                    description="❌ The Discord channel ID is invalid.",
+                    color=0xE02B2B,
+                )
+                return await interaction.response.send_message(
+                    embed=error,
+                    ephemeral=True,
+                )
+        else:
+            channel = interaction.channel
+
+        if not isinstance(channel, discord.TextChannel):
+            error = discord.Embed(
+                description="❌ The embed could not be sent to this channel.",
+                color=0xE02B2B,
+            )
+            return await interaction.response.send_message(
+                embed=error,
+                ephemeral=True,
+            )
+
+        color_value = self.color.value.strip()
+        try:
+            color = int(color_value, 16) if color_value else 0xBEBEFE
+            if not 0 <= color <= 0xFFFFFF:
+                raise ValueError
+        except ValueError:
+            error = discord.Embed(
+                description="❌ The color must be a valid six-digit hex value.",
+                color=0xE02B2B,
+            )
+            return await interaction.response.send_message(
+                embed=error,
+                ephemeral=True,
+            )
+
+        embed = discord.Embed(
+            title=self.embed_title.value.strip() or None,
+            description=self.text.value,
+            color=color,
+        )
+        await channel.send(embed=embed)
+        await interaction.response.send_message(
+            f"✅ Embed sent to {channel.mention}.",
+            ephemeral=True,
+        )
+
         
 
 

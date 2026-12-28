@@ -136,9 +136,9 @@ class TestOwnerCog(unittest.IsolatedAsyncioTestCase):
         bot = DummyBot()
         cog = Owner(bot)
         context = DummyContext(bot=bot)
-        await cog.embed.callback(cog, context, message="hi")
+        await cog.embed.callback(cog, context)
         embed = context.send.call_args.kwargs["embed"]
-        self.assertIn("hi", embed.description)
+        self.assertIn("slash command", embed.description)
 
     async def test_setup(self):
         bot = DummyBot()
