@@ -232,7 +232,7 @@ class General(commands.Cog, name="general"):
         await context.interaction.response.send_modal(modal)
 
 class EmbedModal(discord.ui.Modal, title="Create an Embed"):
-    def __init__(self, cog: 'Owner', guild: discord.Guild):
+    def __init__(self, cog: 'General', guild: discord.Guild):
         super().__init__()
         self.cog = cog
         self.guild = guild
@@ -288,6 +288,28 @@ class EmbedModal(discord.ui.Modal, title="Create an Embed"):
         if not isinstance(channel, discord.TextChannel):
             error = discord.Embed(
                 description="❌ The embed could not be sent to this channel.",
+                color=0xE02B2B,
+            )
+            return await interaction.response.send_message(
+                embed=error,
+                ephemeral=True,
+            )
+
+        user_permissions = channel.permissions_for(interaction.user)
+        if not user_permissions.view_channel or not user_permissions.send_messages:
+            error = discord.Embed(
+                description=f"❌ You are not allowed to write in {channel.mention}.",
+                color=0xE02B2B,
+            )
+            return await interaction.response.send_message(
+                embed=error,
+                ephemeral=True,
+            )
+
+        bot_permissions = channel.permissions_for(self.guild.me)
+        if not bot_permissions.view_channel or not bot_permissions.send_messages:
+            error = discord.Embed(
+                description=f"❌ I'm not allowed to write in {channel.mention}.",
                 color=0xE02B2B,
             )
             return await interaction.response.send_message(
