@@ -1,8 +1,11 @@
 import unittest
 from functools import total_ordering
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
-from cogs.selfroles import RoleView, Selfroles
+import discord
+
+from cogs.selfroles import ReactionRoleView, RoleView, Selfroles
 from tests.helpers import (
     DummyContext,
     DummyGuild,
@@ -104,3 +107,146 @@ class TestSelfrolesCog(unittest.IsolatedAsyncioTestCase):
         self.member.id = self.guild.owner_id
         await self.cog.add_roles.callback(self.cog, self.context, admin)
         self.assertEqual(await self.database.get_self_roles(1), [9])
+
+
+class TestReactionRoles(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.database = await open_database()
+        self.addAsyncCleanup(self.database.close)
+        self.roles = [PositionedRole(5, "a", 1), PositionedRole(6, "b", 2)]
+        self.member = DummyMember(user_id=1)
+        self.member.bot = False
+        self.member.top_role = PositionedRole(7, "mod", 5)
+        self.guild = DummyGuild(1, roles=self.roles, members=[self.member])
+        self.guild.owner_id = 1000
+        self.guild.me = SimpleNamespace(top_role=PositionedRole(8, "bot", 10))
+        self.bot = SimpleNamespace(
+            database=self.database,
+            user=SimpleNamespace(id=99),
+            get_guild=lambda guild_id: self.guild,
+            wait_for=AsyncMock(),
+            logger=MagicMock(),
+        )
+        self.cog = Selfroles(self.bot)
+        self.context = DummyContext(guild=self.guild, author=self.member)
+        self.context.send.return_value = SimpleNamespace(id=50)
+        self.setup = SimpleNamespace(
+            id=50, edit=AsyncMock(), delete=AsyncMock(), add_reaction=AsyncMock()
+        )
+        self.context.channel.get_partial_message = lambda message_id: self.setup
+        self.message = SimpleNamespace(id=60, add_reaction=AsyncMock())
+        self.context.channel.send.return_value = self.message
+
+    def payload(self, emoji, message_id=60, user_id=1, member=None):
+        return SimpleNamespace(
+            guild_id=1,
+            message_id=message_id,
+            user_id=user_id,
+            member=member,
+            emoji=emoji,
+        )
+
+    async def run_command(self, roles):
+        async def wait(view):
+            view.roles = roles
+
+        with patch.object(ReactionRoleView, "wait", wait):
+            await self.cog.reaction_roles.callback(self.cog, self.context, text="Hi")
+
+    async def test_setup(self):
+        thumb = discord.PartialEmoji(name="👍")
+        foreign = discord.PartialEmoji(name="foreign", id=122)
+        custom = discord.PartialEmoji(name="custom", id=123)
+        self.bot.wait_for.side_effect = [
+            self.payload(emoji) for emoji in (thumb, thumb, foreign, custom)
+        ]
+        error = discord.HTTPException(MagicMock(status=400), "Unknown Emoji")
+        self.setup.add_reaction.side_effect = [None, error, None]
+        await self.run_command(self.roles)
+
+        hints = [c.kwargs["embed"].description for c in self.setup.edit.call_args_list]
+        self.assertEqual(len(hints), 4)
+        self.assertIn("already taken", hints[2])
+        self.assertIn("can't use", hints[3])
+        self.setup.delete.assert_awaited_once()
+        embed = self.context.channel.send.call_args.kwargs["embed"]
+        self.assertEqual(
+            embed.description, "Hi\n\n👍 <@&5>\n<:custom:123> <@&6>"
+        )
+        self.assertEqual(
+            [c.args[0] for c in self.message.add_reaction.call_args_list],
+            [thumb, custom],
+        )
+        self.assertEqual(await self.database.get_reaction_role(60, "👍"), 5)
+        self.assertEqual(await self.database.get_reaction_role(60, "123"), 6)
+
+        # Only reactions of the author to the setup message are answers
+        check = self.bot.wait_for.call_args.kwargs["check"]
+        self.assertTrue(check(self.payload(thumb, message_id=50)))
+        self.assertFalse(check(self.payload(thumb, message_id=51)))
+        self.assertFalse(check(self.payload(thumb, message_id=50, user_id=2)))
+
+    async def test_setup_cancelled(self):
+        await self.run_command([])
+        self.bot.wait_for.side_effect = TimeoutError
+        await self.run_command(self.roles)
+        for call in (self.setup.edit.call_args_list[0], self.setup.edit.call_args):
+            self.assertIn("Cancelled", call.kwargs["embed"].description)
+        self.setup.edit.side_effect = discord.NotFound(MagicMock(status=404), "")
+        await self.run_command(self.roles)
+        self.context.channel.send.assert_not_awaited()
+
+    async def test_role_menu(self):
+        view = ReactionRoleView(self.member)
+        interaction = DummyInteraction(user=DummyMember(user_id=2))
+        interaction.guild = self.guild
+        interaction.permissions = SimpleNamespace(manage_roles=True)
+        interaction.response.defer = AsyncMock()
+        choice = SimpleNamespace(values=self.roles)
+        select = ReactionRoleView.select
+
+        await select(view, interaction, choice)
+        interaction.user = self.member
+        interaction.permissions.manage_roles = False
+        await select(view, interaction, choice)
+        interaction.permissions.manage_roles = True
+        choice.values = [self.roles[0], PositionedRole(9, "admin", 7)]
+        await select(view, interaction, choice)
+        self.assertEqual(interaction.response.send_message.await_count, 3)
+        self.assertEqual(view.roles, [])
+        self.assertFalse(view.is_finished())
+
+        choice.values = self.roles
+        await select(view, interaction, choice)
+        self.assertEqual(view.roles, self.roles)
+        self.assertTrue(view.is_finished())
+
+    async def test_reactions(self):
+        thumb = discord.PartialEmoji(name="👍")
+        await self.database.add_reaction_roles(60, {"👍": 5, "123": 6})
+        await self.database.add_reaction_roles(61, {"👍": 6})
+
+        for ignored in (
+            self.payload(discord.PartialEmoji(name="👎")),
+            self.payload(thumb, message_id=62),
+            self.payload(thumb, user_id=99, member=self.member),
+        ):
+            await self.cog.on_raw_reaction_add(ignored)
+        self.member.add_roles.assert_not_awaited()
+
+        await self.cog.on_raw_reaction_add(self.payload(thumb, member=self.member))
+        self.assertEqual(self.member.add_roles.call_args.args, (self.roles[0],))
+        # Custom emojis still work after they were renamed
+        renamed = discord.PartialEmoji(name="renamed", id=123)
+        await self.cog.on_raw_reaction_remove(self.payload(renamed))
+        self.assertEqual(self.member.remove_roles.call_args.args, (self.roles[1],))
+
+        self.member.add_roles.side_effect = discord.Forbidden(MagicMock(status=403), "")
+        await self.cog.on_raw_reaction_add(self.payload(thumb, member=self.member))
+        self.bot.logger.warning.assert_called_once()
+
+        await self.cog.on_raw_message_delete(SimpleNamespace(message_id=60))
+        self.assertIsNone(await self.database.get_reaction_role(60, "👍"))
+        self.assertEqual(await self.database.get_reaction_role(61, "👍"), 6)
+        await self.cog.on_raw_bulk_message_delete(SimpleNamespace(message_ids={61}))
+        self.assertIsNone(await self.database.get_reaction_role(61, "👍"))

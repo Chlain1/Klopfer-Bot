@@ -58,6 +58,13 @@ a setting.
 After updating the bot, run the `sync global` prefix command once to register new slash
 commands.
 
+### Reaction roles
+
+`/reaction_roles` (requires the "Manage Roles" permission) posts a message in the current
+channel that gives everyone who reacts to it the role behind the reaction. The bot first
+asks for the roles, then for the reaction of each role. Removing the reaction removes the
+role again, deleting the message ends it. The text of the message can be set with `text`.
+
 ### Database
 
 All data is stored in SQLite, by default in `database/database.db` (change it with the
