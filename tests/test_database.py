@@ -91,6 +91,14 @@ class TestMigration(unittest.IsolatedAsyncioTestCase):
         manager = await self.open()
         self.assertEqual(len(await manager.get_warnings(2, 3)), 1)
 
+    async def test_version_3_database_without_experience_table_is_upgraded(self):
+        async with aiosqlite.connect(self.path) as old:
+            await old.execute("PRAGMA user_version = 3")
+            await old.commit()
+
+        manager = await self.open()
+        self.assertEqual(await manager.get_experience(1, 2), [])
+
     async def test_hardcoded_ids_are_carried_over_once(self):
         manager = await self.open()
         settings = await manager.get_settings(746337211074478190)
